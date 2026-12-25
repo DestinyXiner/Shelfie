@@ -3,7 +3,7 @@
    so it works without signal and sends its changes when the connection is back. */
 'use strict';
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -48,7 +48,7 @@ function defaultTemplate() {
       f('f_dt', 'DATE TIME', 'datetime'),
       f('f_rem', 'REMARKS', 'longtext'),
       f('h_photo', 'Proof of visit', 'section'),
-      f('p_photo', 'PHOTO', 'photo', { min: 1, max: 3 }),
+      f('p_photo', 'PHOTO', 'photo', { min: 1, max: 3, quick: ['Before', 'After', 'Stock replenished', 'Rack damaged', 'Store closed'] }),
       f('h_qty', 'Products', 'section'),
       ...QTY.map(l => f('q_' + slug(l), l, 'number')),
       f('h_scan', 'Serial range scans', 'section'),
@@ -332,7 +332,7 @@ function whenOf(t, e) {
   return f ? Number(e.values[f.id]) : e.createdAt;
 }
 function searchText(t, e) {
-  return t.fields.filter(f => f.type !== 'photo').map(f => asArr(e.values[f.id]).join(' ')).join(' ').toLowerCase() + ' ' + (e.code || '');
+  return t.fields.map(f => (f.type === 'photo' ? photoList(e.values[f.id]).map(capOf).join(' ') : asArr(e.values[f.id]).join(' '))).join(' ').toLowerCase() + ' ' + (e.code || '');
 }
 
 function renderVisitList() {
@@ -409,7 +409,7 @@ VIEWS.templates = () => {
   setTop(`<h1>Templates</h1><p class="sub">Each template has its own fields and Excel columns. Helpers only see the ones you give them on the Team tab.</p>`);
   const active = tpl();
   const users = t => S.accounts.filter(a => a.role !== 'admin' && (a.templateIds || []).includes(t.id)).map(a => a.name);
-  const card = t => `<button type="button" class="card tpl" data-act="edit-tpl" data-id="${esc(t.id)}"><h2>${esc(t.name)}${active && t.id === active.id ? '<span class="on">In use</span>' : ''}</h2><p class="muted small">${plural(exportCols(t).length + photoFields(t).reduce((n, f) => n + photoMax(f), 0), 'column')} · sheet ${esc(XLSXLite.safeSheetName(t.sheetName || t.name))} · ${users(t).length ? 'helpers: ' + esc(users(t).join(', ')) : 'no helpers yet'}</p></button>`;
+  const card = t => `<button type="button" class="card tpl" data-act="edit-tpl" data-id="${esc(t.id)}"><h2>${esc(t.name)}${active && t.id === active.id ? '<span class="on">In use</span>' : ''}</h2><p class="muted small">${plural(exportCols(t).length + photoFields(t).reduce((n, f) => n + photoMax(f) * 2, 0), 'column')} · sheet ${esc(XLSXLite.safeSheetName(t.sheetName || t.name))} · ${users(t).length ? 'helpers: ' + esc(users(t).join(', ')) : 'no helpers yet'}</p></button>`;
   const removed = S.templates.filter(t => t.archived);
   setMain(`${liveTemplates().map(card).join('')}
     <div class="row"><button type="button" class="btn pink" data-act="new-tpl">${svg('plus')} New template</button><button type="button" class="btn ghost" data-act="import-tpl">Import template file</button></div>
@@ -615,7 +615,7 @@ function saveDraft(now) {
   const snap = { templateId: F.t.id, values: F.values, dtEdited: F.dtEdited, photos: F.newPhotos || {} };
   const write = () => {
     const photos = {};
-    Object.keys(snap.photos).forEach(id => { const p = snap.photos[id]; if (!p.b64) p.b64 = u8ToB64(p.u8); photos[id] = { b64: p.b64, w: p.w, h: p.h, at: p.at, lat: p.lat, lng: p.lng }; });
+    Object.keys(snap.photos).forEach(id => { const p = snap.photos[id]; if (!p.b64) p.b64 = u8ToB64(p.u8); photos[id] = { b64: p.b64, w: p.w, h: p.h, imgH: p.imgH, at: p.at, lat: p.lat, lng: p.lng, lines: p.lines, cap: p.cap || '' }; });
     const base = { templateId: snap.templateId, values: snap.values, dtEdited: snap.dtEdited, at: Date.now() };
     try { localStorage.setItem(DRAFT_KEY, JSON.stringify(Object.assign({}, base, { photos }))); }
     catch (e) { try { localStorage.setItem(DRAFT_KEY, JSON.stringify(base)); } catch (e2) { /* storage full */ } }
@@ -676,7 +676,7 @@ function openEntry(entryId, fromDraft) {
     F.dirty = true;
     // photos kept in the draft come back; any that didn't fit in the draft are dropped from the list
     const kept = fromDraft.photos || {};
-    Object.keys(kept).forEach(id => { const p = kept[id]; try { const u8 = b64ToU8(p.b64); F.newPhotos[id] = { u8, b64: p.b64, w: p.w, h: p.h, at: p.at, lat: p.lat, lng: p.lng }; PH.urls[id] = blobUrl(u8); } catch (e) { /* bad copy */ } });
+    Object.keys(kept).forEach(id => { const p = kept[id]; try { const u8 = b64ToU8(p.b64); F.newPhotos[id] = { u8, b64: p.b64, w: p.w, h: p.h, imgH: p.imgH, at: p.at, lat: p.lat, lng: p.lng, lines: p.lines, cap: p.cap || '' }; PH.urls[id] = blobUrl(u8); } catch (e) { /* bad copy */ } });
     photoFields(t).forEach(f => { F.values[f.id] = photoList(F.values[f.id]).filter(p => F.newPhotos[p.id]); });
   } else {
     const last = S.meta.lastChoice || {};
@@ -782,23 +782,35 @@ function renderScanField(fid) {
 }
 
 /* ---------------- photos ---------------- */
-// Each photo is taken with the camera, shrunk and stamped on the phone, then saved as its own
-// small record next to the visit (accounts/{account}/photos/{id}). The visit only lists the ids.
-const PH = { urls: {}, gone: new Set(), loading: new Set() };
+// Each photo is taken with the camera, shrunk, and stamped on the phone: a band under the picture
+// with date, time, store, GPS and the caption. It is saved as its own small record next to the
+// visit (accounts/{account}/photos/{id}); the visit lists the photo ids and their captions.
+// A saved photo record never changes: a new caption makes a new stamped copy.
+const PH = { urls: {}, gone: new Set(), loading: new Map(), meta: {}, bytes: {} };
+let stampChain = Promise.resolve();
 function u8ToB64(u8) { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); }
 function b64ToU8(b) { const s = atob(b); const u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u; }
 const blobUrl = u8 => URL.createObjectURL(new Blob([u8], { type: 'image/jpeg' }));
+const capOf = p => String((p && p.cap) || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+const quickCaps = f => (Array.isArray(f && f.quick) ? f.quick : []).filter(Boolean);
 function storeValue() {
   const f = F && F.t.fields.find(x => x.type === 'text');
   return f ? String(F.values[f.id] || '').trim().toUpperCase() : '';
 }
 function stampWhen(ms) { const d = new Date(ms); return `${d.getDate()} ${MON[d.getMonth()]} ${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`; }
+function thumbHTML(fid, p, i) {
+  return `<button type="button" class="tview" data-act="view-photo" data-fid="${esc(fid)}" data-i="${i}" aria-label="View photo ${i + 1}">${PH.urls[p.id] ? `<img src="${PH.urls[p.id]}" alt="">` : `<span class="tload">${PH.gone.has(p.id) ? 'Cleared after export' : 'Loading…'}</span>`}</button><button type="button" class="tdel" data-act="del-photo" data-fid="${esc(fid)}" data-i="${i}" aria-label="Delete photo ${i + 1}">×</button><span class="tnum">${i + 1}</span>`;
+}
+function chipsHTML(fid, f, p, i) {
+  const quick = quickCaps(f);
+  return quick.length ? `<div class="qchips">${quick.map(q => `<button type="button" class="qchip${capOf(p) === q ? ' on' : ''}" data-act="qcap" data-fid="${esc(fid)}" data-i="${i}" data-q="${esc(q)}">${esc(q)}</button>`).join('')}</div>` : '';
+}
 function renderPhotoField(fid) {
   const f = F.t.fields.find(x => x.id === fid);
   const grid = $('#pg_' + CSS.escape(fid));
   if (!f || !grid) return;
   const list = photoList(F.values[fid]), mn = photoMin(f), mx = photoMax(f);
-  grid.innerHTML = list.map((p, i) => `<div class="thumb"><button type="button" class="tview" data-act="view-photo" data-fid="${esc(fid)}" data-i="${i}" aria-label="View photo ${i + 1}">${PH.urls[p.id] ? `<img src="${PH.urls[p.id]}" alt="">` : `<span class="tload">${PH.gone.has(p.id) ? 'Cleared after export' : 'Loading…'}</span>`}</button><button type="button" class="tdel" data-act="del-photo" data-fid="${esc(fid)}" data-i="${i}" aria-label="Delete photo ${i + 1}">×</button></div>`).join('');
+  grid.innerHTML = list.map((p, i) => `<div class="prow" data-i="${i}"><div class="thumb">${thumbHTML(fid, p, i)}</div><div class="pcap"><input type="text" class="capin" data-cap="${esc(fid)}" data-i="${i}" value="${esc(p.cap || '')}" maxlength="60" placeholder="Caption (optional)" aria-label="Caption for photo ${i + 1}" autocomplete="off" enterkeyhint="done"><p class="pmeta">Photo ${i + 1} · taken ${esc(fmtTime(p.at))}</p></div>${chipsHTML(fid, f, p, i)}</div>`).join('');
   const cnt = $('#pc_' + CSS.escape(fid));
   if (cnt) cnt.textContent = `${list.length} of ${mx} · at least ${mn}`;
   const btn = $('#pb_' + CSS.escape(fid));
@@ -809,16 +821,31 @@ function renderPhotoField(fid) {
   const acc = F.entry ? F.entry.accountId : myAcc();
   list.forEach(p => { if (!PH.urls[p.id] && !PH.gone.has(p.id)) loadPhoto(acc, p.id, fid); });
 }
+// Updates only the pictures, so a caption being typed keeps its place.
+function refreshThumbs(fid) {
+  const list = photoList(F && F.values[fid]);
+  $$(`#pg_${CSS.escape(fid)} .prow`).forEach(row => { const i = Number(row.dataset.i), p = list[i]; if (p) row.querySelector('.thumb').innerHTML = thumbHTML(fid, p, i); });
+}
+function fetchPhoto(acc, id) {
+  if (PH.loading.has(id)) return PH.loading.get(id);
+  const job = (async () => {
+    try {
+      const d = await withTimeout(Cloud.get(photoPath(acc, id)), 15000);
+      const u8 = d && Cloud.toBytes(d.data);
+      if (u8) {
+        PH.urls[id] = PH.urls[id] || blobUrl(u8);
+        PH.bytes[id] = u8;
+        PH.meta[id] = { lines: Array.isArray(d.lines) ? d.lines : null, imgH: d.imgH || null, at: d.takenAt || null, lat: d.lat == null ? null : d.lat, lng: d.lng == null ? null : d.lng };
+      } else PH.gone.add(id);
+    } catch (e) { /* offline: tried again next time */ }
+    PH.loading.delete(id);
+  })();
+  PH.loading.set(id, job);
+  return job;
+}
 async function loadPhoto(acc, id, fid) {
-  if (PH.loading.has(id)) return;
-  PH.loading.add(id);
-  try {
-    const d = await withTimeout(Cloud.get(photoPath(acc, id)), 15000);
-    const u8 = d && Cloud.toBytes(d.data);
-    if (u8) PH.urls[id] = blobUrl(u8); else PH.gone.add(id);
-  } catch (e) { /* offline: shown again next time */ }
-  PH.loading.delete(id);
-  if (F && $('#pg_' + CSS.escape(fid))) renderPhotoField(fid);
+  await fetchPhoto(acc, id);
+  if (F && $('#pg_' + CSS.escape(fid))) refreshThumbs(fid);
 }
 // Proof photos must come from the camera, and the store number goes on the photo.
 function photoGuard(e) {
@@ -849,50 +876,163 @@ async function onPhotoPicked(input) {
   const lines = [stampWhen(at) + (storeValue() ? ` · Store ${storeValue()}` : ''), g ? `GPS ${g.latitude.toFixed(5)}, ${g.longitude.toFixed(5)}` : 'GPS not available'];
   toast('Adding photo…');
   let out;
-  try { out = await processPhoto(file, lines); } catch (e) { toast('Could not read that photo. Please take it again.'); return; }
+  try { out = await processPhoto(file, lines, ''); } catch (e) { toast('Could not read that photo. Please take it again.'); return; }
   if (!F) return;
   const id = uid('p_');
   PH.urls[id] = out.url;
-  F.newPhotos[id] = { u8: out.u8, w: out.w, h: out.h, at, lat: g ? g.latitude : null, lng: g ? g.longitude : null };
-  F.values[fid] = photoList(F.values[fid]).concat([{ id, at, size: out.u8.length }]);
+  F.newPhotos[id] = { u8: out.u8, w: out.w, h: out.h, imgH: out.imgH, at, lat: g ? g.latitude : null, lng: g ? g.longitude : null, lines, cap: '' };
+  F.values[fid] = photoList(F.values[fid]).concat([{ id, at, size: out.u8.length, cap: '' }]);
   F.dirty = true;
   saveDraft();
   renderPhotoField(fid);
   toast('Photo added');
 }
 const toJpeg = (c, q) => new Promise(res => c.toBlob(res, 'image/jpeg', q));
-// Shrinks to 1280 px on the long side and stamps the bottom with date, time, store and GPS.
-async function processPhoto(file, lines) {
-  const src = URL.createObjectURL(file);
-  const img = new Image();
-  img.src = src;
-  try { await img.decode(); } finally { setTimeout(() => URL.revokeObjectURL(src), 1000); }
-  const k = Math.min(1, 1280 / Math.max(img.naturalWidth, img.naturalHeight));
-  const w = Math.max(1, Math.round(img.naturalWidth * k)), h = Math.max(1, Math.round(img.naturalHeight * k));
-  const c = document.createElement('canvas');
-  c.width = w; c.height = h;
-  const x = c.getContext('2d');
-  x.drawImage(img, 0, 0, w, h);
+const STAMP_FONT = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif';
+// Lines of the stamp band: date/time/store, GPS, then the caption (at most 2 lines).
+function stampLayout(w, h, lines, cap) {
   const fs = Math.max(14, Math.round(Math.min(w, h) * 0.034)), padding = Math.round(fs * 0.55), lh = Math.round(fs * 1.3);
-  const band = lh * lines.length + padding * 2;
-  x.fillStyle = 'rgba(0,0,0,0.58)';
-  x.fillRect(0, h - band, w, band);
-  x.fillStyle = '#ffffff';
+  const rows = lines.map(t => ({ t, cap: false }));
+  if (cap) {
+    const m = document.createElement('canvas').getContext('2d');
+    m.font = `700 ${fs}px ${STAMP_FONT}`;
+    const maxW = w - padding * 2, fits = t => m.measureText(t).width <= maxW;
+    let out = [], cur = '';
+    cap.split(' ').forEach(wd => { const t = cur ? cur + ' ' + wd : wd; if (!cur || fits(t)) cur = t; else { out.push(cur); cur = wd; } });
+    if (cur) out.push(cur);
+    if (out.length > 2) out = [out[0], out.slice(1).join(' ') + '…'];
+    out = out.map(t => { while (t.length > 1 && !fits(t)) t = t.slice(0, -2) + '…'; return t; });
+    out.forEach(t => rows.push({ t, cap: true }));
+  }
+  return { fs, padding, lh, rows, band: lh * rows.length + padding * 2 };
+}
+// Draws the picture (sw × sh of the source, scaled to w × h) with the stamp band under it.
+async function compose(img, sw, sh, w, h, lines, cap) {
+  const L = stampLayout(w, h, lines, cap);
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h + L.band;
+  const x = c.getContext('2d');
+  x.drawImage(img, 0, 0, sw, sh, 0, 0, w, h);
+  x.fillStyle = '#0b1424';
+  x.fillRect(0, h, w, L.band);
   x.textBaseline = 'top';
-  x.font = `600 ${fs}px -apple-system, "Segoe UI", Roboto, Arial, sans-serif`;
-  lines.forEach((t, i) => x.fillText(t, padding, h - band + padding + i * lh));
+  L.rows.forEach((r, i) => {
+    x.font = `${r.cap ? 700 : 600} ${L.fs}px ${STAMP_FONT}`;
+    x.fillStyle = r.cap ? '#40ece6' : '#ffffff';
+    x.fillText(r.t, L.padding, h + L.padding + i * L.lh);
+  });
   let q = 0.72, blob = await toJpeg(c, q);
   while (blob && blob.size > 700 * 1024 && q > 0.4) { q -= 0.12; blob = await toJpeg(c, q); }
   if (!blob) throw new Error('could not encode');
   const u8 = new Uint8Array(await blob.arrayBuffer());
-  return { u8, w, h, url: blobUrl(u8) };
+  return { u8, w, h: c.height, imgH: h, url: blobUrl(u8) };
+}
+async function decodeImage(src) {
+  const img = new Image();
+  img.src = src;
+  try { await img.decode(); } finally { setTimeout(() => URL.revokeObjectURL(src), 1000); }
+  return img;
+}
+// Shrinks to 1280 px on the long side and adds the stamp band.
+async function processPhoto(file, lines, cap) {
+  const img = await decodeImage(URL.createObjectURL(file));
+  const k = Math.min(1, 1280 / Math.max(img.naturalWidth, img.naturalHeight));
+  const w = Math.max(1, Math.round(img.naturalWidth * k)), h = Math.max(1, Math.round(img.naturalHeight * k));
+  return compose(img, img.naturalWidth, img.naturalHeight, w, h, lines, cap);
+}
+// New stamp on an already stamped photo: keeps the picture, redraws the band.
+async function restampBytes(u8, imgH, lines, cap) {
+  const img = await decodeImage(blobUrl(u8));
+  return compose(img, img.naturalWidth, imgH, img.naturalWidth, imgH, lines, cap);
+}
+// The caption a photo currently has stamped on it.
+function stampedCap(fid, p) {
+  if (F.newPhotos[p.id]) return F.newPhotos[p.id].cap || '';
+  return capOf(photoList(F.entry && F.entry.values && F.entry.values[fid]).find(x => x.id === p.id));
+}
+function queueStamp(fid, id) {
+  stampChain = stampChain.then(() => restampPhoto(fid, id)).catch(e => console.warn('stamp', e));
+  return stampChain;
+}
+async function restampPhoto(fid, id) {
+  if (!F) return;
+  const p = photoList(F.values[fid]).find(x => x.id === id);
+  if (!p) return;
+  const cap = capOf(p);
+  if (cap === stampedCap(fid, p)) return;
+  const fresh = F.newPhotos[id];
+  let src;
+  if (fresh) src = fresh;
+  else {
+    if (!PH.bytes[id]) await fetchPhoto(F.entry ? F.entry.accountId : myAcc(), id);
+    const m = PH.meta[id];
+    if (!m || !PH.bytes[id] || !m.imgH || !m.lines) return; // cleared or offline: the caption still goes into Excel
+    src = Object.assign({ u8: PH.bytes[id] }, m);
+  }
+  const out = await restampBytes(src.u8, src.imgH, src.lines, cap);
+  if (!F) return;
+  const cur = photoList(F.values[fid]).find(x => x.id === id);
+  if (!cur) return;
+  if (fresh) {
+    if (PH.urls[id]) URL.revokeObjectURL(PH.urls[id]);
+    Object.assign(fresh, { u8: out.u8, h: out.h, cap, b64: null });
+    PH.urls[id] = out.url;
+  } else {
+    const nid = uid('p_');
+    F.newPhotos[nid] = { u8: out.u8, w: out.w, h: out.h, imgH: out.imgH, at: src.at || cur.at, lat: src.lat, lng: src.lng, lines: src.lines, cap };
+    PH.urls[nid] = out.url;
+    cur.id = nid;
+  }
+  cur.size = out.u8.length;
+  F.dirty = true;
+  saveDraft();
+  if ($('#pg_' + CSS.escape(fid))) refreshThumbs(fid);
+  if (capOf(cur) !== cap) queueStamp(fid, cur.id); // changed again meanwhile
+}
+// Waits until every photo carries its current caption (a short wait at most).
+async function stampAll(t) {
+  photoFields(t).forEach(f => photoList(F.values[f.id]).forEach(p => { p.cap = capOf(p); queueStamp(f.id, p.id); }));
+  const until = Date.now() + 20000;
+  let c;
+  do { c = stampChain; await Promise.race([c, new Promise(r => setTimeout(r, Math.max(0, until - Date.now())))]); } while (c !== stampChain && Date.now() < until);
+}
+function capRow(fid, i) { return $(`#pg_${CSS.escape(fid)} .prow[data-i="${i}"]`); }
+function markChips(fid, i, cap) { const row = capRow(fid, i); if (row) $$('.qchip', row).forEach(b => b.classList.toggle('on', b.dataset.q === cap)); }
+function onCapInput(el) {
+  const fid = el.dataset.cap, i = Number(el.dataset.i);
+  const p = photoList(F && F.values[fid])[i];
+  if (!p) return;
+  p.cap = el.value.slice(0, 60);
+  F.dirty = true;
+  markChips(fid, i, capOf(p));
+  saveDraft();
+}
+function onCapDone(el) {
+  const fid = el.dataset.cap, p = photoList(F && F.values[fid])[Number(el.dataset.i)];
+  if (!p) return;
+  p.cap = capOf(p);
+  el.value = p.cap;
+  queueStamp(fid, p.id);
+}
+// Quick pick: fills the caption; tapping the chosen one again clears it.
+function pickCaption(el) {
+  const fid = el.dataset.fid, i = Number(el.dataset.i), q = el.dataset.q;
+  const p = photoList(F && F.values[fid])[i];
+  if (!p) return;
+  p.cap = capOf(p) === q ? '' : q;
+  const row = capRow(fid, i), inp = row && $('.capin', row);
+  if (inp) inp.value = p.cap;
+  markChips(fid, i, p.cap);
+  F.dirty = true;
+  saveDraft();
+  queueStamp(fid, p.id);
 }
 function viewPhoto(fid, i) {
   const p = photoList(F && F.values[fid])[i];
   if (!p) return;
   const url = PH.urls[p.id];
   if (!url) { toast(PH.gone.has(p.id) ? 'This photo was cleared 90 days after it was exported' : 'The photo is still loading'); return; }
-  modal({ title: `Photo ${i + 1}`, html: `<img class="pfull" src="${url}" alt="Photo ${i + 1}"><p class="muted small">Taken ${esc(fmtDT(p.at))}</p>`, buttons: [{ id: 'ok', label: 'Close', primary: true }] });
+  modal({ title: `Photo ${i + 1}`, html: `<img class="pfull" src="${url}" alt="Photo ${i + 1}"><p class="muted small">Taken ${esc(fmtDT(p.at))}${capOf(p) ? ` · ${esc(capOf(p))}` : ''}</p>`, buttons: [{ id: 'ok', label: 'Close', primary: true }] });
 }
 function removePhoto(fid, i) {
   const list = photoList(F.values[fid]).slice();
@@ -917,7 +1057,7 @@ function photoOps(e, t, oldVals, oldEntry) {
   Object.keys(fresh).forEach(id => {
     if (!now.has(id)) return;
     const p = fresh[id];
-    ops.push({ op: 'set', path: photoPath(e.accountId, id), data: { visitId: e.id, fieldId: now.get(id), data: Cloud.bytes(p.u8), takenAt: p.at, lat: p.lat, lng: p.lng, w: p.w, h: p.h, size: p.u8.length, by: S.uid, createdAt: Date.now(), adminExportedAt: null } });
+    ops.push({ op: 'set', path: photoPath(e.accountId, id), data: { visitId: e.id, fieldId: now.get(id), data: Cloud.bytes(p.u8), takenAt: p.at, lat: p.lat, lng: p.lng, w: p.w, h: p.h, imgH: p.imgH || null, lines: p.lines || null, cap: p.cap || '', size: p.u8.length, by: S.uid, createdAt: Date.now(), adminExportedAt: null } });
   });
   before.forEach(id => { if (!now.has(id) && !out.has(id)) ops.push({ op: 'delete', path: photoPath(e.accountId, id) }); });
   return ops;
@@ -927,12 +1067,15 @@ async function photoBytes(acc, id) {
   const d = await Cloud.get(photoPath(acc, id));
   return d ? Cloud.toBytes(d.data) : null;
 }
-// One ZIP: visit-details.xlsx (photo columns at the end, as links) plus a photos folder.
+// One ZIP: visit-details.xlsx (photo columns at the end, as links, then their captions) plus a photos folder.
 async function buildZip(t, entries, zipName) {
   const list = entries.slice().sort((a, b) => a.createdAt - b.createdAt);
   const cols = exportCols(t), pf = photoFields(t);
   const headers = cols.map(f => f.label);
-  pf.forEach(f => { for (let i = 1; i <= photoMax(f); i++) headers.push(`${f.label} ${i}`); });
+  pf.forEach(f => {
+    for (let i = 1; i <= photoMax(f); i++) headers.push(`${f.label} ${i}`);
+    for (let i = 1; i <= photoMax(f); i++) headers.push(`${f.label} ${i} CAPTION`);
+  });
   const seen = {}, files = [], photoIds = [], rows = [];
   for (const e of list) {
     const row = cols.map(f => cellFor(f, e.values[f.id]));
@@ -943,9 +1086,10 @@ async function buildZip(t, entries, zipName) {
     if (seen[base] > 1) base += String.fromCharCode(96 + seen[base]); // same store again that day: b, c, …
     let k = 0;
     for (const f of pf) {
-      const ps = photoList(e.values[f.id]);
+      const ps = photoList(e.values[f.id]), caps = [];
       for (let i = 0; i < photoMax(f); i++) {
         const p = ps[i];
+        caps.push(p && capOf(p) ? { s: capOf(p) } : null); // blank when no caption
         if (!p) { row.push(null); continue; }
         k++;
         const name = `${base}${k > 1 ? '_' + k : ''}.jpg`;
@@ -953,6 +1097,7 @@ async function buildZip(t, entries, zipName) {
         if (u8) { files.push({ name: 'photos/' + name, data: u8 }); photoIds.push({ acc: e.accountId, id: p.id, visit: e.id }); row.push({ s: name, link: 'photos/' + name }); }
         else row.push({ s: `${name} (cleared)` });
       }
+      caps.forEach(c => row.push(c));
     }
     rows.push(row);
   }
@@ -1080,6 +1225,7 @@ async function saveEntry() {
   }
   F.saving = true;
   const saveBtns = $$('#panel [data-act="form-save"]');
+  if (photoFields(t).length) { await stampAll(t); if (!F) return; } // captions onto the photos
   if (F.isNew) {
     if (t.fields.some(f => f.type === 'gps')) {
       if (!F.gps) { saveBtns.forEach(b => { b.dataset.label = b.textContent; b.textContent = 'Getting location…'; }); await waitForGps(5000); }
@@ -1139,6 +1285,7 @@ function serialOps(e, t, oldVals) {
 
 function endForm() {
   if (F) { stopGps(); clearInterval(F.clock); }
+  PH.bytes = {};
   F = null;
   closePanel();
 }
@@ -1828,7 +1975,7 @@ function renderTE() {
     if (f.required) bits.push('required');
     if (f.type === 'dropdown') bits.push(plural((f.options || []).length, 'option') + (f.remember ? ', starts on last choice' : f.default ? `, starts on ${f.default}` : ''));
     if (f.type === 'scan') bits.push(f.rule === 'serial' ? 'serial range only' : 'any barcode');
-    if (f.type === 'photo') bits.push(`${photoMin(f) === photoMax(f) ? photoMin(f) : photoMin(f) + '–' + photoMax(f)} per visit · last Excel columns`);
+    if (f.type === 'photo') bits.push(`${photoMin(f) === photoMax(f) ? photoMin(f) : photoMin(f) + '–' + photoMax(f)} per visit · ${quickCaps(f).length ? plural(quickCaps(f).length, 'quick caption') : 'captions typed'} · last Excel columns`);
     return `<div class="frow ${f.type === 'section' ? 'sect' : ''}"><button type="button" class="fmeta" data-act="te-field" data-i="${i}"><b>${esc(f.label)}</b><span>${esc(bits.join(' · '))}</span></button>
       <button type="button" class="mv" data-act="te-up" data-i="${i}" aria-label="Move ${esc(f.label)} up" ${i === 0 ? 'disabled' : ''}>${svg('up')}</button>
       <button type="button" class="mv" data-act="te-down" data-i="${i}" aria-label="Move ${esc(f.label)} down" ${i === t.fields.length - 1 ? 'disabled' : ''}>${svg('down')}</button></div>`;
@@ -1899,6 +2046,7 @@ async function editField(i) {
     <div data-for="photo">
       <label class="fld" style="margin-top:12px"><span class="lab">Photos needed per visit</span><select id="feMin">${[1, 2, 3].map(n => `<option value="${n}" ${photoMin(f) === n ? 'selected' : ''}>At least ${n}</option>`).join('')}</select></label>
       <label class="fld"><span class="lab">Most photos per visit</span><select id="feMax">${[1, 2, 3].map(n => `<option value="${n}" ${photoMax(f) === n ? 'selected' : ''}>Up to ${n}</option>`).join('')}</select></label>
+      <label class="fld"><span class="lab">Quick-pick captions, one per line (optional)</span><textarea id="feQuick" rows="5" placeholder="Before&#10;After&#10;Store closed">${esc(quickCaps(f).join('\n'))}</textarea></label>
     </div>
     <p class="muted small" id="feTypeNote"></p>
     <p class="err" id="feErr"></p>`;
@@ -1910,7 +2058,7 @@ async function editField(i) {
       const sync = () => {
         const ty = $('#feType', d).value;
         $$('[data-for]', d).forEach(el => { el.hidden = !el.dataset.for.split(' ').includes(ty); });
-        const notes = { autoid: 'A new 6-character code is made for every visit, never repeated.', gps: 'Filled in from the phone\'s GPS when you save.', datetime: 'Stamped when you save. You can still change it on the visit.', section: 'A heading to group fields on the form. It is not an Excel column.', photo: 'Camera only. Date, time, store and GPS are stamped on each photo. In Excel these are the last columns (e.g. PHOTO 1, PHOTO 2, PHOTO 3), with links to the files in the photos folder.' };
+        const notes = { autoid: 'A new 6-character code is made for every visit, never repeated.', gps: 'Filled in from the phone\'s GPS when you save.', datetime: 'Stamped when you save. You can still change it on the visit.', section: 'A heading to group fields on the form. It is not an Excel column.', photo: 'Camera only. Date, time, store, GPS and the caption are stamped on each photo. In Excel the last columns are the photos (e.g. PHOTO 1 to 3, as links to the files in the photos folder), then their captions (PHOTO 1 CAPTION to PHOTO 3 CAPTION).' };
         let n = notes[ty] || '';
         if (!isNew && ty !== f.type) n += (n ? ' ' : '') + 'Visits saved earlier keep their old values for this field.';
         $('#feTypeNote', d).textContent = n;
@@ -1958,7 +2106,10 @@ async function editField(i) {
     else if (st && nf.options.includes(st)) nf.default = st;
   }
   if (ty === 'scan') { nf.rule = $('#feRule', d).value; nf.multi = $('#feMulti', d).checked; }
-  if (ty === 'photo') { nf.min = Number($('#feMin', d).value); nf.max = Number($('#feMax', d).value); }
+  if (ty === 'photo') {
+    nf.min = Number($('#feMin', d).value); nf.max = Number($('#feMax', d).value);
+    nf.quick = [...new Set($('#feQuick', d).value.split('\n').map(x => x.replace(/\s+/g, ' ').trim().slice(0, 60)).filter(Boolean))].slice(0, 12);
+  }
   if (isNew) TE.t.fields.push(nf); else TE.t.fields[i] = nf;
   TE.dirty = true;
   renderTE();
@@ -2109,6 +2260,7 @@ const ACTIONS = {
   'form-delete': () => deleteEntry(),
   scan: el => openScanner(el.dataset.fid),
   'view-photo': el => viewPhoto(el.dataset.fid, Number(el.dataset.i)),
+  qcap: el => pickCaption(el),
   'del-photo': async el => { if (await confirmBox('Delete this photo?', 'It is removed from this visit when you save.', 'Delete', true)) removePhoto(el.dataset.fid, Number(el.dataset.i)); },
   'type-scan': el => typeScan(el.dataset.fid),
   unscan: async el => {
@@ -2192,6 +2344,7 @@ function bind() {
   });
   document.addEventListener('input', e => {
     if (e.target.id === 'q') { S.search = e.target.value; S.limit = 150; renderVisitList(); return; }
+    if (e.target.dataset && e.target.dataset.cap) return onCapInput(e.target);
     if (e.target.closest('#form')) return onFormInput(e);
     if (e.target.closest('#teForm')) return onTEInput(e);
   });
@@ -2203,11 +2356,13 @@ function bind() {
       return;
     }
     if (e.target.dataset && e.target.dataset.photo) { onPhotoPicked(e.target); return; }
+    if (e.target.dataset && e.target.dataset.cap) { onCapDone(e.target); return; }
     if (e.target.closest('#form') && e.target.tagName === 'SELECT') onFormInput(e);
   });
   document.addEventListener('keydown', e => {
     if (e.key !== 'Enter' || !e.target.closest || !e.target.closest('#form') || e.target.tagName !== 'INPUT') return;
     e.preventDefault();
+    if (e.target.dataset.cap) { e.target.blur(); return; } // caption done
     const all = $$('#form [data-fid]').filter(el => el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA');
     const next = all[all.indexOf(e.target) + 1];
     if (next) next.focus(); else e.target.blur();

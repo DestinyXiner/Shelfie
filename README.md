@@ -3,10 +3,14 @@
 Shelfie records store visits: store number, job type, GPS location, date and time, remarks, product quantities, SERIAL RANGE barcode scans and **proof-of-visit photos**. It works like Omni Data 2 (admin, helpers, shared team account, fast sync, works with no signal), with these differences:
 
 - **Photo field:** every visit needs at least 1 photo and can have up to 3 (the admin can change this per template). Photos come from the camera only.
-- **Stamp:** each photo gets a band at the bottom with the date, time, store number and GPS position.
+- **Captions:** each photo has an optional caption box. Drivers can type a caption or tap a quick-pick caption (the admin sets these per template, for example Before, After, Store closed).
+- **Stamp:** a band under each photo shows the date, time, store number, GPS position and the caption. The band sits below the picture, so nothing in the photo is covered.
 - **Only the admin exports.** Helpers add, edit and view their own visits. They have no Export tab.
 - **Export = one ZIP per person**, for example `Shelfie_Ali_2026-12-25_1830.zip`. Each ZIP holds:
-  - `visit-details.xlsx`, where the photo columns are the last columns (PHOTO 1, PHOTO 2, PHOTO 3). Each cell shows the photo's file name, and clicking it opens the photo.
+  - `visit-details.xlsx`, ending with the photo columns (PHOTO 1, PHOTO 2, PHOTO 3) and then the caption columns (PHOTO 1 CAPTION, PHOTO 2 CAPTION, PHOTO 3 CAPTION).
+    - Each photo cell shows the photo's file name, and clicking it opens the photo.
+    - A caption cell is blank when nothing was typed or picked.
+    - REMARKS stays exactly as the driver typed it.
   - a `photos` folder, with names like `2026-12-25_3008.jpg`, `2026-12-25_3008_2.jpg` (2nd photo) and `2026-12-25_3008b.jpg` (a second visit to the same store that day).
 
 Unzip the file before opening the Excel file, so the links can find the photos folder next to it.
@@ -61,6 +65,9 @@ On the **Team** tab, tap **Add helper**. Enter a name, the number of phones (2 f
 ## Everyday use
 
 - **Taking photos:** type the store number first (it goes on the photo), then tap **Take photo**. Tap a photo to see it full size. Tap × to remove it.
+  - **Caption:** type in the box beside the photo, or tap a quick pick. Tapping the chosen quick pick again clears it.
+  - The caption is stamped on the photo as soon as you finish typing, and again on Save if it changed.
+  - Changing a caption later (also on a visit already exported) makes a new stamped copy. It keeps the original date, time and GPS.
   - The camera opens directly.
   - A photo picked from the gallery, or taken more than 10 minutes earlier, is refused.
   - A visit can't be saved until it has the minimum number of photos.
@@ -73,7 +80,11 @@ On the **Team** tab, tap **Add helper**. Enter a name, the number of phones (2 f
   - Each visit shows **New** until you export it, then **Collected**.
   - Helpers can still edit a collected visit. It then goes into your next export again.
   - Helpers can delete a visit only until you have exported it.
-- **Templates tab:** open a template, then the PHOTO field, to set the number of photos needed (1–3) and the most allowed (1–3). You can add a photo field to any template.
+- **Templates tab:** open a template, then the PHOTO field, to set:
+  - the number of photos needed (1–3) and the most allowed (1–3)
+  - the quick-pick captions, one per line (up to 12)
+
+  You can add a photo field to any template.
 
 ## Photo storage and the free plan
 
