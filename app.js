@@ -3,7 +3,7 @@
    so it works without signal and sends its changes when the connection is back. */
 'use strict';
 
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.1';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -89,6 +89,7 @@ const RULES = {
 const S = { templates: [], entries: [], exports: [], accounts: [], devices: [], me: null, uid: null, started: false, meta: {}, view: 'visits', search: '', limit: 150, person: 'all', oldCount: 0 };
 const setMeta = (key, value) => { S.meta[key] = value; LS.set(key, value); return Promise.resolve(); };
 const settings = () => Object.assign({ sound: true, vibrate: true }, S.meta.settings || {});
+const hideDone = () => !!settings().hideDone; // per phone: hide visits already exported/collected
 const liveTemplates = () => S.templates.filter(t => !t.archived);
 const tpl = id => (id ? (S.templates.find(t => t.id === id) || null) : (liveTemplates().find(t => t.id === S.meta.activeTemplateId) || liveTemplates()[0] || null));
 const entriesOf = tid => S.entries.filter(e => e.templateId === tid);
@@ -302,8 +303,8 @@ function renderVisitsTop() {
   const nNew = list.filter(e => !exportedAt(e)).length;
   const who = isAdmin() ? `<button type="button" class="tchip" data-act="pick-person" aria-label="Choose whose visits to show">${esc(S.person === 'all' ? 'Everyone' : accName(S.person))} ▾</button>` : '';
   setTop(`<div class="hrow"><h1>Visits</h1>${syncLabel()}</div>
-    <div class="chiprow"><button type="button" class="tchip" data-act="pick-tpl" aria-label="Change template">${esc(t.name)} ▾</button>${who}</div>
-    <div class="stats"><div><b>${nToday}</b><span>today</span></div><div><b class="${nNew ? 'hot' : ''}">${nNew}</b><span>${isAdmin() ? 'not exported' : 'not collected'}</span></div><div><b>${list.length}</b><span>in the list</span></div></div>`);
+    <div class="chiprow"><button type="button" class="tchip" data-act="pick-tpl" aria-label="Change template">${esc(t.name)} ▾</button>${who}<button type="button" class="tchip tog${hideDone() ? ' on' : ''}" data-act="toggle-done" aria-pressed="${hideDone()}">${hideDone() ? '✓ ' : ''}Hide ${isAdmin() ? 'exported' : 'collected'}</button></div>
+    <div class="stats"><div><b>${nToday}</b><span>today</span></div><div><b class="${nNew ? 'hot' : ''}">${nNew}</b><span>${isAdmin() ? 'not exported' : 'not collected'}</span></div><div><b>${hideDone() ? nNew : list.length}</b><span>in the list</span></div></div>`);
 }
 
 function entryTitle(t, e) {
@@ -341,9 +342,10 @@ function renderVisitList() {
   if (!box || !t) return;
   const q = S.search.trim().toLowerCase();
   let list = visibleEntries(t.id).sort((a, b) => whenOf(t, b) - whenOf(t, a));
+  if (hideDone()) list = list.filter(e => !exportedAt(e));
   if (q) list = list.filter(e => searchText(t, e).includes(q) || (isAdmin() && accName(e.accountId).toLowerCase().includes(q)));
   if (!list.length) {
-    box.innerHTML = q ? `<p class="empty">No visits match “${esc(S.search)}”.</p>` : `<div class="empty"><b>No visits yet</b>Tap <b style="display:inline;font-size:inherit">New visit</b> when you reach a store.</div>`;
+    box.innerHTML = q ? `<p class="empty">No visits match “${esc(S.search)}”.</p>` : hideDone() && visibleEntries(t.id).length ? `<div class="empty"><b>Nothing waiting</b>Every visit here has been ${isAdmin() ? 'exported' : 'collected'}. Tap “Hide ${isAdmin() ? 'exported' : 'collected'}” to see them.</div>` : `<div class="empty"><b>No visits yet</b>Tap <b style="display:inline;font-size:inherit">New visit</b> when you reach a store.</div>`;
     return;
   }
   const dd = t.fields.find(f => f.type === 'dropdown');
@@ -360,7 +362,7 @@ function renderVisitList() {
     html += `<button type="button" class="visit" data-act="edit" data-id="${esc(e.id)}"><span class="st">${esc(entryTitle(t, e))}${job ? `<span class="pill">${esc(job)}</span>` : ''}</span><span class="tm">${fmtTime(when)}</span><span class="sm">${who}${esc(entrySummary(t, e))}</span><span class="tg">${tag}</span></button>`;
   }
   if (list.length > S.limit) html += `<button type="button" class="btn ghost more" data-act="more">Show more (${list.length - S.limit})</button>`;
-  html += '<p class="muted small" style="text-align:center;margin-top:18px">Shows the last 31 days, plus anything not exported yet.</p>';
+  html += `<p class="muted small" style="text-align:center;margin-top:18px">${hideDone() ? `Only visits not yet ${isAdmin() ? 'exported' : 'collected'}.` : `Shows the last 31 days, plus anything not ${isAdmin() ? 'exported' : 'collected'} yet.`}</p>`;
   box.innerHTML = html;
 }
 
@@ -402,7 +404,7 @@ function exportHistory(list) {
     const t = tpl(x.templateId);
     const who = isAdmin() ? `${accName(x.accountId)} · ` : '';
     return `<li><div><b>${esc(fmtDT(x.at))} · ${plural(x.count, 'visit')}</b><span>${esc(who)}${esc(x.fileName)}${t && !isAdmin() && S.templates.length > 1 ? ' · ' + esc(t.name) : ''}</span></div><button type="button" class="btn ghost" data-act="reshare" data-id="${esc(x.id)}">Share again</button></li>`;
-  }).join('')}</ul><p class="muted small">“Share again” rebuilds the same visits as they are now. It doesn't change what counts as new. Photos are kept for 90 days after export.</p>`;
+  }).join('')}</ul><p class="muted small">“Share again” rebuilds the same visits as they are now. It doesn't change what counts as new. Visits and photos are cleared 60 days after export.</p>`;
 }
 
 VIEWS.templates = () => {
@@ -667,7 +669,7 @@ function openEntry(entryId, fromDraft) {
   if (entryId && !existing) { toast('That visit is no longer available'); return; }
   const t = existing ? tpl(existing.templateId) : (fromDraft ? tpl(fromDraft.templateId) : tpl());
   if (!t) { toast(existing ? 'That visit’s template isn’t available on this phone' : 'No template to record with yet'); return; }
-  F = { t, id: existing ? existing.id : null, isNew: !existing, values: {}, newPhotos: {}, dirty: false, dtEdited: false, gps: null, gpsErr: null, gpsWatch: null, gpsWaiters: [], clock: null, exportedAt: existing ? exportedAt(existing) : null, entry: existing };
+  F = { t, id: existing ? existing.id : null, isNew: !existing, locked: !!(existing && existing.adminExportedAt), values: {}, newPhotos: {}, dirty: false, dtEdited: false, gps: null, gpsErr: null, gpsWatch: null, gpsWaiters: [], clock: null, exportedAt: existing ? exportedAt(existing) : null, entry: existing };
   if (existing) {
     F.values = clone(existing.values || {});
   } else if (fromDraft) {
@@ -693,6 +695,7 @@ function openEntry(entryId, fromDraft) {
   openPanel(formHTML(), () => leaveForm());
   $$('#panel .scanf').forEach(el => renderScanField(el.dataset.f));
   $$('#panel .photof').forEach(el => renderPhotoField(el.dataset.f));
+  if (F.locked) $$('#form input, #form select, #form textarea').forEach(el => { el.disabled = true; }); // exported: view only
   t.fields.filter(f => f.type === 'scan').forEach(f => getDetector(f.rule).catch(() => {}));
   if (F.isNew && t.fields.some(f => f.type === 'gps' || f.type === 'photo')) startGps();
   if (F.isNew) F.clock = setInterval(updateDtChip, 15000);
@@ -706,8 +709,8 @@ function formHTML() {
   const t = F.t, e = F.entry;
   let chips = t.fields.filter(f => (TYPES[f.type] || {}).auto).map(f => {
     if (f.type === 'autoid') return `<span class="chip">ID <b>${esc(F.values[f.id])}</b></span>`;
-    if (f.type === 'gps') return `<button type="button" class="chip" id="gpsChip" data-act="gps">${esc(gpsLabel().text)}</button>`;
-    if (f.type === 'datetime') return `<button type="button" class="chip" id="dtChip" data-act="dt" data-fid="${esc(f.id)}">${esc(dtLabel(f))}</button>`;
+    if (f.type === 'gps') return `<button type="button" class="chip" id="gpsChip" data-act="gps" ${F.locked ? 'disabled' : ''}>${esc(gpsLabel().text)}</button>`;
+    if (f.type === 'datetime') return `<button type="button" class="chip" id="dtChip" data-act="dt" data-fid="${esc(f.id)}" ${F.locked ? 'disabled' : ''}>${esc(dtLabel(f))}</button>`;
     return '';
   }).join('');
   if (e && isAdmin() && e.accountId !== myAcc()) chips = `<span class="chip">By <b>${esc(accName(e.accountId))}</b></span>` + chips;
@@ -719,14 +722,14 @@ function formHTML() {
     body += fieldHTML(f);
   }
   flush();
-  let note = !F.isNew && F.exportedAt ? (isAdmin() ? `<p class="note">Exported on ${esc(fmtDT(F.exportedAt))}. If you save changes, this visit goes into the next export again.</p>` : `<p class="note">Your admin collected this visit on ${esc(fmtDT(F.exportedAt))}. If you save changes, they collect it again.</p>`) : '';
-  const locked = e && !isAdmin() && e.adminExportedAt;
-  if (locked) note += '<p class="note">It can’t be deleted now, but you can still edit it.</p>';
-  return `<div class="pbar"><button type="button" data-act="form-cancel">Cancel</button><h2>${F.isNew ? 'New visit' : 'Edit visit'}</h2><button type="button" class="save" data-act="form-save">Save</button></div>
+  const ro = F.locked;
+  const note = ro ? (isAdmin() ? `<p class="note">Exported on ${esc(fmtDT(F.exportedAt))}, so it can’t be changed. Make any corrections in the exported Excel file.</p>` : `<p class="note">Your admin collected this visit on ${esc(fmtDT(F.exportedAt))}, so it can’t be changed. If something is wrong, tell your admin.</p>`) : '';
+  const canDelete = !F.isNew && (!ro || isAdmin());
+  return `<div class="pbar"><button type="button" data-act="form-cancel">${ro ? 'Close' : 'Cancel'}</button><h2>${F.isNew ? 'New visit' : ro ? (isAdmin() ? 'Exported visit' : 'Collected visit') : 'Edit visit'}</h2>${ro ? '<span></span>' : '<button type="button" class="save" data-act="form-save">Save</button>'}</div>
     ${chips ? `<div class="strip">${chips}</div>` : ''}
-    <div class="pbody"><div class="pin" id="form">${note}${body}
-      <button type="button" class="btn pink wide" data-act="form-save" style="margin-top:18px">Save visit</button>
-      ${F.isNew || locked ? '' : '<div class="delrow"><button type="button" class="btn danger wide" data-act="form-delete">Delete this visit</button></div>'}
+    <div class="pbody"><div class="pin${ro ? ' ro' : ''}" id="form">${note}${body}
+      ${ro ? '' : '<button type="button" class="btn pink wide" data-act="form-save" style="margin-top:18px">Save visit</button>'}
+      ${canDelete ? '<div class="delrow"><button type="button" class="btn danger wide" data-act="form-delete">Delete this visit</button></div>' : ''}
     </div></div>`;
 }
 
@@ -810,7 +813,7 @@ function renderPhotoField(fid) {
   const grid = $('#pg_' + CSS.escape(fid));
   if (!f || !grid) return;
   const list = photoList(F.values[fid]), mn = photoMin(f), mx = photoMax(f);
-  grid.innerHTML = list.map((p, i) => `<div class="prow" data-i="${i}"><div class="thumb">${thumbHTML(fid, p, i)}</div><div class="pcap"><input type="text" class="capin" data-cap="${esc(fid)}" data-i="${i}" value="${esc(p.cap || '')}" maxlength="60" placeholder="Caption (optional)" aria-label="Caption for photo ${i + 1}" autocomplete="off" enterkeyhint="done"><p class="pmeta">Photo ${i + 1} · taken ${esc(fmtTime(p.at))}</p></div>${chipsHTML(fid, f, p, i)}</div>`).join('');
+  grid.innerHTML = list.map((p, i) => `<div class="prow" data-i="${i}"><div class="thumb">${thumbHTML(fid, p, i)}</div><div class="pcap"><input type="text" class="capin" data-cap="${esc(fid)}" data-i="${i}" value="${esc(p.cap || '')}" maxlength="60" placeholder="${F.locked ? 'No caption' : 'Caption (optional)'}" aria-label="Caption for photo ${i + 1}" autocomplete="off" enterkeyhint="done" ${F.locked ? 'disabled' : ''}><p class="pmeta">Photo ${i + 1} · taken ${esc(fmtTime(p.at))}</p></div>${chipsHTML(fid, f, p, i)}</div>`).join('');
   const cnt = $('#pc_' + CSS.escape(fid));
   if (cnt) cnt.textContent = `${list.length} of ${mx} · at least ${mn}`;
   const btn = $('#pb_' + CSS.escape(fid));
@@ -849,7 +852,7 @@ async function loadPhoto(acc, id, fid) {
 }
 // Proof photos must come from the camera, and the store number goes on the photo.
 function photoGuard(e) {
-  if (!F) return false;
+  if (!F || F.locked) { e.preventDefault(); return false; }
   if (storeValue() || !F.t.fields.some(x => x.type === 'text')) {
     if (!F.isNew && F.gpsWatch == null) startGps();
     return true;
@@ -1031,7 +1034,7 @@ function viewPhoto(fid, i) {
   const p = photoList(F && F.values[fid])[i];
   if (!p) return;
   const url = PH.urls[p.id];
-  if (!url) { toast(PH.gone.has(p.id) ? 'This photo was cleared 90 days after it was exported' : 'The photo is still loading'); return; }
+  if (!url) { toast(PH.gone.has(p.id) ? 'This photo is no longer stored' : 'The photo is still loading'); return; }
   modal({ title: `Photo ${i + 1}`, html: `<img class="pfull" src="${url}" alt="Photo ${i + 1}"><p class="muted small">Taken ${esc(fmtDT(p.at))}${capOf(p) ? ` · ${esc(capOf(p))}` : ''}</p>`, buttons: [{ id: 'ok', label: 'Close', primary: true }] });
 }
 function removePhoto(fid, i) {
@@ -1045,7 +1048,7 @@ function removePhoto(fid, i) {
   renderPhotoField(fid);
 }
 // Photo records to write or delete when a visit is saved (or deleted). A helper can't delete a photo
-// the admin already exported; it stays until the 90-day clean-up removes it.
+// the admin already exported; it stays until the 60-day clean-up removes it.
 function photoOps(e, t, oldVals, oldEntry) {
   const out = new Set(isAdmin() ? [] : ((oldEntry && oldEntry.photosOut) || []));
   const fresh = (F && F.newPhotos) || {};
@@ -1105,17 +1108,30 @@ async function buildZip(t, entries, zipName) {
   const zip = XLSXLite.zip([{ name: 'visit-details.xlsx', data: xlsx }].concat(files));
   return { file: new File([zip], zipName, { type: 'application/zip' }), photoIds, photoCount: files.length };
 }
-// Admin, about once a day: removes photos exported more than 90 days ago. Never touches unexported photos.
-async function cleanupPhotos() {
+// Admin, about once a day: deletes visits exported more than 60 days ago, together with their photos,
+// their scanned serial ranges (used by the duplicate check) and that old export history.
+const KEEP_DAYS = 60;
+async function cleanupExported() {
   if (!isAdmin() || Date.now() - LS.get('lastCleanup', 0) < 864e5) return;
   LS.set('lastCleanup', Date.now());
-  const cut = Date.now() - 90 * 864e5;
+  const now = Date.now(), cut = now - KEEP_DAYS * 864e5;
+  const q = (coll, filters) => withTimeout(Cloud.query(coll, filters, null, 400), 20000);
   for (const a of S.accounts) {
     try {
-      const rows = await withTimeout(Cloud.query(`accounts/${a.id}/photos`, [['adminExportedAt', '<=', cut]], null, 300), 20000);
-      if (rows.length) await commit(rows.map(r => ({ op: 'delete', path: photoPath(a.id, r.id) })), 'Could not clear old photos');
+      const ops = [];
+      for (const v of await q(`accounts/${a.id}/visits`, [['adminExportedAt', '<=', cut]])) {
+        rangesOf(tpl(v.data.templateId), v.data.values).forEach(r => ops.push({ op: 'delete', path: `serials/${v.id}_${r}` }));
+        ops.push({ op: 'delete', path: `accounts/${a.id}/visits/${v.id}` });
+      }
+      (await q(`accounts/${a.id}/photos`, [['adminExportedAt', '<=', cut]])).forEach(r => ops.push({ op: 'delete', path: photoPath(a.id, r.id) }));
+      (await q(`accounts/${a.id}/exports`, [['at', '<=', cut]])).forEach(r => ops.push({ op: 'delete', path: `accounts/${a.id}/exports/${r.id}` }));
+      if (ops.length) await commit(ops, 'Could not clear old visits');
     } catch (e) { /* tried again next time */ }
   }
+  try { // ranges kept back by version 1.2.0
+    const old = await q('serials', [['gone', '<=', now]]);
+    if (old.length) await commit(old.map(r => ({ op: 'delete', path: `serials/${r.id}` })), 'Could not clear old scans');
+  } catch (e) { /* tried again next time */ }
 }
 
 function dtLabel(f) {
@@ -1200,8 +1216,19 @@ function onFormInput(e) {
   saveDraft();
 }
 
+// A visit exported (or removed) while its form was open can't be saved any more.
+async function exportedMeanwhile() {
+  if (!F || F.isNew) return false;
+  const live = S.entries.find(x => x.id === F.id);
+  if (live && !live.adminExportedAt) return false;
+  F.saving = false;
+  await modal({ title: isAdmin() ? 'Already exported' : 'Already collected', html: `<p>${isAdmin() ? 'This visit was exported while it was open, so it can’t be changed. Make any corrections in the exported Excel file.' : 'Your admin collected this visit while you had it open, so your change wasn’t saved. Tell your admin what needs changing.'}</p>` });
+  endForm();
+  return true;
+}
 async function saveEntry() {
-  if (!F || F.saving) return;
+  if (!F || F.saving || F.locked) return;
+  if (await exportedMeanwhile()) return;
   const t = F.t, vals = F.values;
   for (const f of t.fields) {
     if (f.type === 'text') { let v = String(vals[f.id] || '').trim(); if (f.caps) v = v.toUpperCase(); vals[f.id] = v; const el = $('#in_' + CSS.escape(f.id)); if (el) el.value = v; }
@@ -1245,6 +1272,7 @@ async function saveEntry() {
     if (F.dirty && (old.adminExportedAt || old.selfExportedAt)) Object.assign(e, { adminExportedAt: null, selfExportedAt: null, adminExportId: null, selfExportId: null, reExport: true });
   }
   delete e.pending;
+  if (await exportedMeanwhile()) return;
   commit(photoOps(e, t, oldVals, F.entry).concat([{ op: 'set', path: visitPath(e), data: visitDoc(e) }], serialOps(e, t, oldVals)), 'Could not save the visit').catch(() => {});
   e.pending = true;
   const i = S.entries.findIndex(x => x.id === e.id);
@@ -1262,7 +1290,7 @@ async function saveEntry() {
 function visitDoc(e) {
   const d = {};
   ['accountId', 'templateId', 'code', 'values', 'createdAt', 'updatedAt', 'day', 'by', 'adminExportedAt', 'selfExportedAt', 'adminExportId', 'selfExportId', 'reExport'].forEach(k => { d[k] = e[k] === undefined ? null : e[k]; });
-  d.photosOut = Array.isArray(e.photosOut) ? e.photosOut : []; // photos the admin has exported (kept until the 90-day clean-up)
+  d.photosOut = Array.isArray(e.photosOut) ? e.photosOut : []; // photos the admin has exported (kept until the 60-day clean-up)
   if (!d.day) d.day = dayKey(d.createdAt || Date.now());
   return d;
 }
@@ -1308,7 +1336,8 @@ async function deleteEntry() {
   if (!e) return endForm();
   if (!isAdmin() && e.adminExportedAt) { toast('Your admin has already collected this visit, so it can’t be deleted'); return; }
   const other = isAdmin() && e.accountId !== myAcc();
-  if (!(await confirmBox('Delete this visit?', other ? `This deletes ${accName(e.accountId)}'s visit for everyone. This cannot be undone.` : 'It is removed for everyone on this account. This cannot be undone.', 'Delete', true))) return;
+  const already = e.adminExportedAt ? ' It stays in the files you already exported.' : '';
+  if (!(await confirmBox('Delete this visit?', (other ? `This deletes ${accName(e.accountId)}'s visit and its photos for everyone. This cannot be undone.` : 'It and its photos are removed for everyone on this account. This cannot be undone.') + already, 'Delete', true))) return;
   const tt = tpl(e.templateId);
   commit(photoOps(Object.assign({}, e, { values: {} }), tt, e.values, e).concat([{ op: 'delete', path: visitPath(e) }], serialOps(Object.assign({}, e, { values: {} }), tt, e.values)), 'Could not delete the visit').catch(() => {});
   S.entries = S.entries.filter(x => x.id !== e.id);
@@ -1593,7 +1622,7 @@ async function remoteClash(v) {
       if (F && d.v === F.id) continue;
       if (BigInt(d.s) <= r.b && r.a <= BigInt(d.e)) {
         const when = d.d ? fmtDate(new Date(d.d + 'T12:00:00').getTime()) : 'earlier';
-        const where = isAdmin() ? `${accName(d.a)}'s visit on ${when}` : (d.a === myAcc() ? `one of your visits on ${when}` : `another account's visit on ${when}`);
+        const where = (isAdmin() ? `${accName(d.a)}'s visit on ${when}` : (d.a === myAcc() ? `one of your visits on ${when}` : `another account's visit on ${when}`)) + (d.gone ? ' (since cleared)' : '');
         return { kind: d.r === v ? 'same' : 'overlap', value: d.r, where };
       }
     }
@@ -1929,7 +1958,7 @@ async function reshare(xid) {
   if (!list.length) { toast('Those visits are no longer in the database'); return; }
   let z;
   try { z = await buildZip(t, list, x.fileName); } catch (e) { toast('Could not collect the photos. Check the internet connection.'); return; }
-  await modal({ title: 'File ready', html: `<p>${esc(x.fileName)} · ${plural(list.length, 'visit')} · ${plural(z.photoCount, 'photo')}</p><p class="muted small">Photos cleared after 90 days show as “(cleared)”.</p>`, buttons: [{ id: 'cancel', label: 'Close' }, { id: 'ok', label: 'Share', primary: true }],
+  await modal({ title: 'File ready', html: `<p>${esc(x.fileName)} · ${plural(list.length, 'visit')} · ${plural(z.photoCount, 'photo')}</p><p class="muted small">Photos that are no longer stored show as “(cleared)”.</p>`, buttons: [{ id: 'cancel', label: 'Close' }, { id: 'ok', label: 'Share', primary: true }],
     validate: id => { if (id === 'ok') shareFiles([z.file]); return true; } });
 }
 
@@ -2261,6 +2290,7 @@ const ACTIONS = {
   scan: el => openScanner(el.dataset.fid),
   'view-photo': el => viewPhoto(el.dataset.fid, Number(el.dataset.i)),
   qcap: el => pickCaption(el),
+  'toggle-done': () => { const st = settings(); st.hideDone = !st.hideDone; setMeta('settings', st); S.limit = 150; VIEWS.visits(); },
   'del-photo': async el => { if (await confirmBox('Delete this photo?', 'It is removed from this visit when you save.', 'Delete', true)) removePhoto(el.dataset.fid, Number(el.dataset.i)); },
   'type-scan': el => typeScan(el.dataset.fid),
   unscan: async el => {
@@ -2332,6 +2362,7 @@ const ACTIONS = {
   }
 };
 
+const LOCKED_ACTS = new Set(['form-save', 'scan', 'type-scan', 'unscan', 'del-photo', 'qcap', 'gps', 'dt']);
 function bind() {
   document.addEventListener('click', e => {
     const tab = e.target.closest('#tabs button');
@@ -2339,6 +2370,7 @@ function bind() {
     if (e.target.closest('[data-pguard]') && !e.target.matches('input[data-photo]')) { photoGuard(e); return; }
     const a = e.target.closest('[data-act]');
     if (!a || a.disabled) return;
+    if (F && F.locked && LOCKED_ACTS.has(a.dataset.act)) return; // exported visit: view only
     const fn = ACTIONS[a.dataset.act];
     if (fn) fn(a, e);
   });
@@ -2471,7 +2503,7 @@ function startAdmin() {
     S.accounts.forEach(a => { if (!L.has(`v:${a.id}:recent`)) listenVisits(a.id); });
     [...L.keys()].filter(k => k.startsWith('v:') && k.endsWith(':recent')).map(k => k.split(':')[1]).forEach(id => { if (!ids.has(id)) unlistenVisits(id); });
     if (S.person !== 'all' && !ids.has(S.person)) S.person = 'all';
-    if (!S.cleanupTimer) S.cleanupTimer = setTimeout(cleanupPhotos, 20000); // clears photos exported 90+ days ago
+    if (!S.cleanupTimer) S.cleanupTimer = setTimeout(cleanupExported, 20000); // clears visits and photos exported 60+ days ago
     scheduleRender();
   }, onListenError));
   listen('devices', () => Cloud.listenQuery('devices', [], docs => { S.devices = docs.map(d => Object.assign({}, d.data, { id: d.id })); scheduleRender(); }, onListenError));

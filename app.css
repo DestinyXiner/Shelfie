@@ -220,6 +220,12 @@ body.locked #toast{bottom:calc(var(--sab) + 24px)}
 /* multi-user */
 .chiprow{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
 .chiprow .tchip{max-width:100%}
+.tchip.tog{background:transparent;box-shadow:inset 0 0 0 1.5px rgba(143,211,255,.35);color:#d6ecf7;font-weight:600}
+.tchip.tog.on{background:var(--accent);box-shadow:none;color:var(--navy);font-weight:700}
+/* exported visit: view only */
+#form.ro .pbtn,#form.ro .tdel,#form.ro .qchips,#form.ro .scanbtns,#form.ro .ranges button{display:none!important}
+#form.ro input:disabled,#form.ro select:disabled,#form.ro textarea:disabled{opacity:1;color:var(--ink);-webkit-text-fill-color:var(--ink);background:var(--soft)}
+.chip:disabled{opacity:1;cursor:default}
 .sync{flex:none;font-size:13px;font-weight:700;border-radius:999px;padding:6px 11px;background:rgba(255,255,255,.1);white-space:nowrap}
 .sync.ok{color:#9be8c7}.sync.wait{color:#fde68a}.sync.off{color:#ffb3b3}
 .who{font-weight:700;color:var(--ink);margin-right:6px}

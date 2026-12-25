@@ -6,6 +6,7 @@ Shelfie records store visits: store number, job type, GPS location, date and tim
 - **Captions:** each photo has an optional caption box. Drivers can type a caption or tap a quick-pick caption (the admin sets these per template, for example Before, After, Store closed).
 - **Stamp:** a band under each photo shows the date, time, store number, GPS position and the caption. The band sits below the picture, so nothing in the photo is covered.
 - **Only the admin exports.** Helpers add, edit and view their own visits. They have no Export tab.
+- **Exported visits are view only, for everyone (admin included).** Make any corrections in the exported Excel file. The admin can still delete a visit.
 - **Export = one ZIP per person**, for example `Shelfie_Ali_2026-12-25_1830.zip`. Each ZIP holds:
   - `visit-details.xlsx`, ending with the photo columns (PHOTO 1, PHOTO 2, PHOTO 3) and then the caption columns (PHOTO 1 CAPTION, PHOTO 2 CAPTION, PHOTO 3 CAPTION).
     - Each photo cell shows the photo's file name, and clicking it opens the photo.
@@ -76,40 +77,41 @@ On the **Team** tab, tap **Add helper**. Enter a name, the number of phones (2 f
   - **Export all** makes one ZIP per person with their new visits. You can also export one person on their own.
   - Shelfie collects the photos first. Then tap **Share** (iPhone: choose **Save to Files**), or **Save files** on a computer.
   - **Share again** rebuilds an earlier export as the visits are now.
-- **Helpers:**
-  - Each visit shows **New** until you export it, then **Collected**.
-  - Helpers can still edit a collected visit. It then goes into your next export again.
+- **After export:**
+  - A visit shows **New** until you export it, then **Exported** (on helpers' phones: **Collected**).
+  - It then opens view only: no Save button, and photos, captions and scans can't be changed. This is enforced by the database rules too, so it holds even on a phone with an older version of the app.
+  - If a helper has a visit open while you export it, their Save is refused with a message telling them to contact you.
   - Helpers can delete a visit only until you have exported it.
+- **Hide exported / Hide collected:** a button at the top of the Visits list shows only visits not yet exported. Each phone remembers its own choice.
 - **Templates tab:** open a template, then the PHOTO field, to set:
   - the number of photos needed (1–3) and the most allowed (1–3)
   - the quick-pick captions, one per line (up to 12)
 
   You can add a photo field to any template.
 
-## Photo storage and the free plan
+## How long things are kept
 
-Photos are stored in the Firestore database itself, so no credit card is needed.
+Photos are stored in the Firestore database itself, so no credit card is needed. Each photo is shrunk to 1280 pixels on its long side, usually 100–300 KB.
 
-- Each photo is shrunk to 1280 pixels on its long side, usually 100–300 KB.
-- **Clean-up:** about once a day, the admin's phone deletes photos that were **exported more than 90 days ago**.
-  - Photos that were never exported are never deleted.
-  - Visits themselves are never deleted, only their old photos. In the app those show as "Cleared after export".
-  - In "Share again" files, those photos are named with "(cleared)".
-- **Free limit:** 1 GiB of storage. At 600 visits a month with 1–2 photos each, expect roughly 0.5–0.7 GiB at the busiest point.
+- **60 days after export, visits and their photos are deleted** from the database. The admin's phone does this about once a day, shortly after you open Shelfie.
+  - The export history older than 60 days is cleared at the same time, so **Share again** only covers the last 60 days.
+  - Visits and photos that were never exported are never deleted.
+- **Scanned serial ranges are cleared with their visit,** 60 days after export. Until then, a range scanned again by anyone on the team is caught by the duplicate warning. After that it isn't.
+- **Free limit:** 1 GiB of storage. At 600 visits a month with 1–2 photos each, expect roughly 0.3–0.5 GiB at the busiest point.
 - **Checking usage:** see **Databases & Storage › Firestore › Usage** in the Firebase console.
-- **Keep the ZIPs.** After 90 days they are the only copy of the photos.
+- **Keep the ZIPs.** After 60 days they are the only copy of the visits and photos.
 
 ## If something doesn't work
 
 - **"One setup step left":** `config.js` still says `null`. Do step 2 and upload `config.js` again.
 - **"Could not sign this phone in":** check the internet connection and that **Anonymous** sign-in is on.
-- **"this account isn't allowed to do that":** the rules weren't published, or are Omni Data's. Paste Shelfie's `firestore.rules` again and click **Publish**.
+- **"this account isn't allowed to do that":** the rules weren't published, are out of date, or are Omni Data's. Paste Shelfie's latest `firestore.rules` again and click **Publish**.
 - **Camera doesn't open:** iPhone: Settings › Safari › Camera › Allow. Android: allow the camera for Chrome.
 - **Scanning won't start:** Settings › Check scanner shows which part is missing.
 
 ## Updating the app later
 
-Upload the changed files. Then, in `sw.js`, change the `VERSION` line (for example `shelfie-v1.0.1`). `config.js` is always fetched fresh.
+Upload the changed files. Then, in `sw.js`, change the `VERSION` line (for example `shelfie-v1.2.2`). `config.js` is always fetched fresh. If `firestore.rules` changed, paste it into Firebase and click **Publish** too.
 
 ## Files
 

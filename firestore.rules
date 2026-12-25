@@ -56,13 +56,17 @@ service cloud.firestore {
           || (owns(acc)
               && request.resource.data.accountId == acc
               && request.resource.data.templateId in get(accPath(acc)).data.templateIds);
-        // Helpers may edit their own visits; editing can clear the admin's "exported" mark, never set it.
-        allow update: if isAdmin()
-          || (owns(acc)
-              && request.resource.data.accountId == acc
-              && request.resource.data.templateId == resource.data.templateId
-              && (request.resource.data.adminExportedAt == resource.data.adminExportedAt
-                  || request.resource.data.adminExportedAt == null));
+        // A visit can be edited until the admin exports it. After that it is view only:
+        // the only change allowed is the admin writing the export marks.
+        allow update: if (resource.data.adminExportedAt == null
+            && (isAdmin()
+                || (owns(acc)
+                    && request.resource.data.accountId == acc
+                    && request.resource.data.templateId == resource.data.templateId
+                    && request.resource.data.adminExportedAt == null)))
+          || (isAdmin()
+              && request.resource.data.adminExportedAt != null
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['adminExportedAt', 'adminExportId', 'reExport', 'photosOut']));
         // Helpers may delete their own visits until the admin has exported them.
         allow delete: if isAdmin() || (owns(acc) && resource.data.adminExportedAt == null);
       }
@@ -76,6 +80,7 @@ service cloud.firestore {
         // Only the admin marks photos as exported.
         allow update: if isAdmin();
         // Helpers may delete their own photos until the admin has exported them.
+        // The admin's phone deletes exported photos 60 days after export.
         allow delete: if isAdmin() || (owns(acc) && resource.data.adminExportedAt == null);
       }
 
@@ -114,10 +119,11 @@ service cloud.firestore {
     }
 
     // Index of scanned serial ranges, so a range scanned by anyone on the team is caught.
+    // A visit's ranges are deleted with the visit (60 days after export).
     match /serials/{s} {
       allow read: if active();
       allow create: if isAdmin() || (active() && request.resource.data.a == myAcc());
-      allow update: if false;
+      allow update: if isAdmin();
       allow delete: if isAdmin() || (active() && resource.data.a == myAcc());
     }
   }
