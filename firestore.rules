@@ -1,0 +1,124 @@
+rules_version = '2';
+
+// Shelfie security rules.
+// Paste all of this into Firebase console > Firestore Database > Rules, then click Publish.
+//
+// How it works: each phone signs in on its own. A phone belongs to an account once it has
+// a document in /devices/{its id}. It gets one by using a join code (or, only once ever,
+// by setting up the database and becoming the admin).
+// Helpers can only reach their own account's visits and photos, and the templates assigned to them.
+// Only the admin exports. The admin account can reach everything.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function devPath() { return /databases/$(database)/documents/devices/$(request.auth.uid); }
+    function accPath(id) { return /databases/$(database)/documents/accounts/$(id); }
+    function setupPath() { return /databases/$(database)/documents/config/setup; }
+    function isMember() { return signedIn() && exists(devPath()); }
+    function myAcc() { return get(devPath()).data.accountId; }
+    function active() { return isMember() && get(accPath(myAcc())).data.active == true; }
+    function isAdmin() { return active() && get(accPath(myAcc())).data.role == 'admin'; }
+    function owns(acc) { return active() && myAcc() == acc; }
+    // The very first setup: allowed once, in the same write that creates /config/setup.
+    function claiming() {
+      return signedIn() && !exists(setupPath())
+        && getAfter(setupPath()).data.claimedBy == request.auth.uid;
+    }
+
+    match /config/setup {
+      allow get: if signedIn();
+      allow create: if claiming();
+      allow update, delete: if false;
+    }
+
+    match /accounts/{acc} {
+      allow get: if isAdmin() || (isMember() && myAcc() == acc);
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        || (acc == 'admin' && claiming()
+            && request.resource.data.role == 'admin'
+            && request.resource.data.deviceCount == 1);
+      // A phone joining with a code may only add 1 to the phone count, up to the limit.
+      allow update: if isAdmin()
+        || (signedIn() && !exists(devPath())
+            && resource.data.active == true
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['deviceCount'])
+            && request.resource.data.deviceCount == resource.data.deviceCount + 1
+            && request.resource.data.deviceCount <= resource.data.maxDevices
+            && getAfter(devPath()).data.accountId == acc);
+      allow delete: if isAdmin() && acc != 'admin';
+
+      match /visits/{visit} {
+        allow read: if isAdmin() || owns(acc);
+        allow create: if isAdmin()
+          || (owns(acc)
+              && request.resource.data.accountId == acc
+              && request.resource.data.templateId in get(accPath(acc)).data.templateIds);
+        // Helpers may edit their own visits; editing can clear the admin's "exported" mark, never set it.
+        allow update: if isAdmin()
+          || (owns(acc)
+              && request.resource.data.accountId == acc
+              && request.resource.data.templateId == resource.data.templateId
+              && (request.resource.data.adminExportedAt == resource.data.adminExportedAt
+                  || request.resource.data.adminExportedAt == null));
+        // Helpers may delete their own visits until the admin has exported them.
+        allow delete: if isAdmin() || (owns(acc) && resource.data.adminExportedAt == null);
+      }
+
+      // Proof-of-visit photos: one small stamped JPEG per document (Firestore's limit is 1 MB).
+      match /photos/{photo} {
+        allow read: if isAdmin() || owns(acc);
+        allow create: if (isAdmin() || (owns(acc) && request.resource.data.adminExportedAt == null))
+          && request.resource.data.data is bytes
+          && request.resource.data.data.size() <= 950000;
+        // Only the admin marks photos as exported.
+        allow update: if isAdmin();
+        // Helpers may delete their own photos until the admin has exported them.
+        allow delete: if isAdmin() || (owns(acc) && resource.data.adminExportedAt == null);
+      }
+
+      // Export history. Only the admin exports.
+      match /exports/{exp} {
+        allow read, write: if isAdmin();
+      }
+    }
+
+    match /joinCodes/{code} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if isAdmin() || (claiming() && request.resource.data.accountId == 'admin');
+      allow update, delete: if isAdmin();
+    }
+
+    match /devices/{uid} {
+      allow get: if (signedIn() && request.auth.uid == uid) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if signedIn() && request.auth.uid == uid && (
+          (request.resource.data.accountId == 'admin' && claiming())
+          || (exists(/databases/$(database)/documents/joinCodes/$(request.resource.data.code))
+              && get(/databases/$(database)/documents/joinCodes/$(request.resource.data.code)).data.accountId == request.resource.data.accountId
+              && getAfter(accPath(request.resource.data.accountId)).data.deviceCount
+                 == get(accPath(request.resource.data.accountId)).data.deviceCount + 1));
+      allow update: if isAdmin()
+        || (signedIn() && request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastSeen', 'name']));
+      allow delete: if isAdmin();
+    }
+
+    match /templates/{t} {
+      allow get: if isAdmin() || (active() && t in get(accPath(myAcc())).data.templateIds);
+      allow list: if isAdmin();
+      allow write: if isAdmin();
+    }
+
+    // Index of scanned serial ranges, so a range scanned by anyone on the team is caught.
+    match /serials/{s} {
+      allow read: if active();
+      allow create: if isAdmin() || (active() && request.resource.data.a == myAcc());
+      allow update: if false;
+      allow delete: if isAdmin() || (active() && resource.data.a == myAcc());
+    }
+  }
+}

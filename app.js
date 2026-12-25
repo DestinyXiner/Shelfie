@@ -1,0 +1,2518 @@
+/* Shelfie — store visit recorder for an admin and helpers.
+   Visits and templates live in a shared Firebase database (cloud.js). Each phone keeps a copy,
+   so it works without signal and sends its changes when the connection is back. */
+'use strict';
+
+const APP_VERSION = '1.0.0';
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const clone = o => JSON.parse(JSON.stringify(o));
+const uid = p => p + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const plural = (n, w, ws) => `${n} ${n === 1 ? w : (ws || w + 's')}`;
+const slug = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+
+const ICON = {
+  up: '<path d="M6 15l6-6 6 6"/>',
+  down: '<path d="M6 9l6 6 6-6"/>',
+  scan: '<path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2M8 8v8M11 8v8M14 8v8M17 8v8"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  camera: '<path d="M4 8h3.2l1.8-2.6h6l1.8 2.6H20v11H4z"/><circle cx="12" cy="13.2" r="3.4"/>'
+};
+const svg = k => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON[k]}</svg>`;
+
+/* ---------------- storage ---------------- */
+// Small settings stay on this phone. Visits and templates live in the shared database (cloud.js).
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem('shelfie.' + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem('shelfie.' + k, JSON.stringify(v)); } catch (e) { /* ignore */ } }
+};
+// Visits saved by the earlier phone-only version, so they can be moved into the database.
+// Shelfie has no earlier phone-only version to import from.
+const OldLocal = { async read() { return null; } };
+
+/* ---------------- defaults ---------------- */
+const JOB_TYPES = ['Scheduled', 'Ad-hoc', 'MOL GC', 'New Store', 'Store Closure', '2x Rack', 'Rack', 'Mileage', 'ERPorCarpark', 'Region 1-3', 'Region 4-6', 'Region 7', 'Region 8', 'Region 9', 'Others'];
+const QTY = ['ROBLOX 30', 'ROBLOX 75', 'ROBLOX VAR 10-300', 'RAZER 10', 'RAZER 50', 'RAZER 80', 'RAZER VAR 10-400', 'GARENA 20.40', 'GARENA 51', 'IQIYI 1M', 'IQIYI 3M', 'PLAYSTATION 20', 'PLAYSTATION 40', 'PLAYSTATION 100', 'PLAYSTATION VAR 20-400'];
+const SCANS = ['RAZER 10 SCAN', 'RAZER 50 SCAN', 'RAZER 80 SCAN', 'RAZER 10-400 SCAN'];
+
+function defaultTemplate() {
+  const f = (id, label, type, extra) => Object.assign({ id, label, type }, extra || {});
+  return {
+    id: 'tpl_visit', name: 'Store visit', sheetName: 'Omni_Data', createdAt: Date.now(),
+    fields: [
+      f('f_barcode', 'BARCODE', 'autoid'),
+      f('f_store', 'STORE NUMBER', 'text', { required: true, caps: true, suggest: true }),
+      f('f_job', 'JOB TYPE', 'dropdown', { options: JOB_TYPES.slice(), default: 'Scheduled' }),
+      f('f_loc', 'LOCATION', 'gps'),
+      f('f_dt', 'DATE TIME', 'datetime'),
+      f('f_rem', 'REMARKS', 'longtext'),
+      f('h_photo', 'Proof of visit', 'section'),
+      f('p_photo', 'PHOTO', 'photo', { min: 1, max: 3 }),
+      f('h_qty', 'Products', 'section'),
+      ...QTY.map(l => f('q_' + slug(l), l, 'number')),
+      f('h_scan', 'Serial range scans', 'section'),
+      ...SCANS.map(l => f('s_' + slug(l), l, 'scan', { rule: 'serial', multi: true }))
+    ]
+  };
+}
+function blankTemplate(name) {
+  return {
+    id: uid('tpl_'), name, sheetName: XLSXLite.safeSheetName(name), createdAt: Date.now(),
+    fields: [
+      { id: uid('f_'), label: 'BARCODE', type: 'autoid' },
+      { id: uid('f_'), label: 'LOCATION', type: 'gps' },
+      { id: uid('f_'), label: 'DATE TIME', type: 'datetime' }
+    ]
+  };
+}
+
+const TYPES = {
+  text: { name: 'Text' },
+  number: { name: 'Number (number pad)' },
+  dropdown: { name: 'Dropdown list' },
+  longtext: { name: 'Remarks (long text)' },
+  scan: { name: 'Barcode scan' },
+  photo: { name: 'Photo (camera)' },
+  autoid: { name: 'Unique ID (automatic)', auto: true },
+  gps: { name: 'GPS location (automatic)', auto: true },
+  datetime: { name: 'Date & time (automatic)', auto: true },
+  section: { name: 'Heading (not exported)', noExport: true }
+};
+
+const RULES = {
+  serial: 'Serial range only (Code 128, e.g. 20736299522-20736300021)',
+  any: 'Any barcode or QR code'
+};
+
+/* ---------------- state ---------------- */
+const S = { templates: [], entries: [], exports: [], accounts: [], devices: [], me: null, uid: null, started: false, meta: {}, view: 'visits', search: '', limit: 150, person: 'all', oldCount: 0 };
+const setMeta = (key, value) => { S.meta[key] = value; LS.set(key, value); return Promise.resolve(); };
+const settings = () => Object.assign({ sound: true, vibrate: true }, S.meta.settings || {});
+const liveTemplates = () => S.templates.filter(t => !t.archived);
+const tpl = id => (id ? (S.templates.find(t => t.id === id) || null) : (liveTemplates().find(t => t.id === S.meta.activeTemplateId) || liveTemplates()[0] || null));
+const entriesOf = tid => S.entries.filter(e => e.templateId === tid);
+const exportCols = t => t.fields.filter(f => !(TYPES[f.type] || {}).noExport && f.type !== 'photo');
+const photoFields = t => (t ? t.fields.filter(f => f.type === 'photo') : []);
+const photoMax = f => Math.min(3, Math.max(1, Number(f.max) || 3));
+const photoMin = f => Math.min(photoMax(f), Math.max(1, f.min == null ? 1 : Number(f.min) || 1));
+const photoList = v => (Array.isArray(v) ? v.filter(p => p && typeof p === 'object' && p.id) : []);
+const photoPath = (acc, id) => `accounts/${acc}/photos/${id}`;
+const isAdmin = () => !!(S.me && S.me.role === 'admin');
+const myAcc = () => (S.me ? S.me.accountId : null);
+const exportedAt = e => e.adminExportedAt || null; // only the admin exports in Shelfie
+const accName = id => { const a = S.accounts.find(x => x.id === id); return a ? a.name : (id === 'admin' ? 'Admin' : 'Helper'); };
+const visibleEntries = tid => entriesOf(tid).filter(e => !isAdmin() || S.person === 'all' || e.accountId === S.person);
+const visitPath = e => `accounts/${e.accountId}/visits/${e.id}`;
+const pad20 = n => n.toString().padStart(20, '0');
+const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(Object.assign(new Error('timeout'), { code: 'timeout' })), ms))]);
+const CODE_ABC = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function newJoinCode() {
+  const out = [];
+  while (out.length < 12) { for (const x of crypto.getRandomValues(new Uint8Array(16))) if (out.length < 12) out.push(CODE_ABC[x % 32]); }
+  return out.join('');
+}
+const normCode = s => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+const fmtCode = c => normCode(c).replace(/(.{4})(?=.)/g, '$1-');
+const joinLink = c => `${location.origin}${location.pathname}#join=${fmtCode(c)}`;
+function codeFromHash() { const m = location.hash.match(/join=([A-Za-z0-9-]+)/); return m ? normCode(m[1]) : ''; }
+function deviceName() {
+  const ua = navigator.userAgent;
+  if (/iPhone/.test(ua)) return 'iPhone';
+  if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return 'iPad';
+  if (/Android/.test(ua)) return 'Android phone';
+  if (/Macintosh/.test(ua)) return 'Mac';
+  if (/Windows/.test(ua)) return 'Windows PC';
+  return 'Browser';
+}
+
+/* ---------------- time + values ---------------- */
+const pad = n => String(n).padStart(2, '0');
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const WD = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const dayKey = ms => { const d = new Date(ms); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+const fmtTime = ms => { const d = new Date(ms); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const fmtDate = ms => { const d = new Date(ms); return `${d.getDate()} ${MON[d.getMonth()]}${d.getFullYear() !== new Date().getFullYear() ? ' ' + d.getFullYear() : ''}`; };
+const fmtDT = ms => `${fmtDate(ms)}, ${fmtTime(ms)}`;
+const localISO = ms => { const d = new Date(ms); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; };
+const fileStamp = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}`; };
+function dayLabel(key) {
+  if (key === dayKey(Date.now())) return 'Today';
+  if (key === dayKey(Date.now() - 864e5)) return 'Yesterday';
+  const [Y, M, D] = key.split('-').map(Number);
+  const d = new Date(Y, M - 1, D);
+  return `${WD[d.getDay()]} ${D} ${MON[M - 1]}${Y !== new Date().getFullYear() ? ' ' + Y : ''}`;
+}
+const asArr = v => Array.isArray(v) ? v : (v == null || v === '' ? [] : [String(v)]);
+const isEmpty = (f, v) => (f.type === 'photo' ? photoList(v).length < photoMin(f) : f.type === 'scan' ? asArr(v).length === 0 : (v == null || String(v).trim() === ''));
+function parseRange(v) {
+  const m = String(v).match(/^(\d{1,20})-(\d{1,20})$/);
+  if (!m) return null;
+  const a = BigInt(m[1]), b = BigInt(m[2]);
+  return a <= b ? { a, b } : { a: b, b: a };
+}
+function rangeCount(v) {
+  const r = parseRange(v);
+  if (!r) return null;
+  const n = r.b - r.a + 1n;
+  return n <= 1000000n ? Number(n) : null;
+}
+function newCode() {
+  const A = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  const used = new Set(S.entries.map(e => e.code));
+  if (F && F.values) Object.values(F.values).forEach(v => used.add(v));
+  for (;;) {
+    const out = [];
+    while (out.length < 6) {
+      const b = crypto.getRandomValues(new Uint8Array(12));
+      for (const x of b) if (x < 252 && out.length < 6) out.push(A[x % 36]);
+    }
+    const c = out.join('');
+    if (!used.has(c)) return c;
+  }
+}
+const fmtGps = p => `${p.coords.latitude.toFixed(7)}, ${p.coords.longitude.toFixed(7)}`;
+
+/* ---------------- small UI helpers ---------------- */
+let toastTimer;
+function toast(msg, opts) {
+  const o = opts || {};
+  const el = $('#toast');
+  el.innerHTML = `<span>${esc(msg)}</span>${o.action ? `<button type="button">${esc(o.action)}</button>` : ''}`;
+  if (o.action) el.querySelector('button').onclick = () => { el.classList.remove('on'); o.onAction && o.onAction(); };
+  el.classList.add('on');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('on'), o.ms || (o.action ? 6000 : 2600));
+}
+
+let modalResolve = null;
+function modal({ title, html, buttons, onOpen, validate }) {
+  const d = $('#dlg');
+  if (d.open) { d.close(); if (modalResolve) modalResolve({ id: 'cancel', el: d }); }
+  const btns = buttons || [{ id: 'ok', label: 'OK', primary: true }];
+  d.innerHTML = `<form class="mbox" novalidate>${title ? `<h2>${esc(title)}</h2>` : ''}<div class="mbody">${html || ''}</div><div class="mbtns">${btns.map(b => `<button type="button" class="btn ${b.primary ? 'pink' : b.danger ? 'danger' : 'ghost'}" data-m="${b.id}">${esc(b.label)}</button>`).join('')}</div></form>`;
+  return new Promise(res => {
+    modalResolve = res;
+    const finish = id => { modalResolve = null; d.close(); res({ id, el: d }); if (renderPending) scheduleRender(); };
+    d.onclick = e => {
+      const b = e.target.closest('[data-m]');
+      if (!b) return;
+      if (validate && validate(b.dataset.m, d) === false) return;
+      finish(b.dataset.m);
+    };
+    d.oncancel = e => { e.preventDefault(); finish('cancel'); };
+    d.querySelector('form').onsubmit = e => {
+      e.preventDefault();
+      const p = btns.find(b => b.primary);
+      if (p) d.querySelector(`[data-m="${p.id}"]`).click();
+    };
+    d.showModal();
+    if (onOpen) onOpen(d);
+  });
+}
+async function confirmBox(title, text, ok, danger) {
+  const r = await modal({ title, html: `<p>${esc(text)}</p>`, buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label: ok || 'OK', primary: !danger, danger: !!danger }] });
+  return r.id === 'ok';
+}
+
+function shareOrDownload(file, forceDownload) { return shareFiles([file], forceDownload); }
+// Must be called straight from a tap: no awaits before navigator.share.
+function shareFiles(files, forceDownload) {
+  if (!forceDownload && navigator.canShare && navigator.share) {
+    let ok = false;
+    try { ok = navigator.canShare({ files }); } catch (e) { ok = false; }
+    if (ok) {
+      return navigator.share({ files, title: files.length === 1 ? files[0].name : 'Shelfie export' }).then(() => true, err => {
+        if (err && err.name === 'AbortError') return false;
+        files.forEach((f, i) => setTimeout(() => downloadFile(f), i * 400));
+        return true;
+      });
+    }
+  }
+  files.forEach((f, i) => setTimeout(() => downloadFile(f), i * 400));
+  return Promise.resolve(true);
+}
+
+function downloadFile(file) {
+  const url = URL.createObjectURL(file);
+  const a = document.createElement('a');
+  a.href = url; a.download = file.name; a.rel = 'noopener';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+const isStandalone = () => (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
+
+/* ---------------- views ---------------- */
+const VIEWS = {};
+const setTop = html => { $('#top').innerHTML = html; };
+const setMain = html => { $('#main').innerHTML = html; };
+
+function show(view) {
+  if (!S.me || !S.started) return;
+  const tabs = isAdmin() ? ['visits', 'export', 'templates', 'team', 'settings'] : ['visits', 'settings']; // only the admin exports
+  if (!tabs.includes(view)) view = 'visits';
+  S.view = view;
+  $('#tabs').hidden = false;
+  $('#tabs').style.gridTemplateColumns = `repeat(${tabs.length}, minmax(0, 1fr))`;
+  $$('#tabs button').forEach(b => { b.hidden = !tabs.includes(b.dataset.view); b.classList.toggle('on', b.dataset.view === view); });
+  $('#fab').hidden = view !== 'visits' || !tpl();
+  VIEWS[view]();
+}
+function syncLabel() {
+  const waiting = S.entries.filter(e => e.pending).length;
+  if (!navigator.onLine) return `<span class="sync off">Offline${waiting ? ` · ${waiting} waiting` : ''}</span>`;
+  if (waiting) return `<span class="sync wait">Sending ${waiting}…</span>`;
+  return '<span class="sync ok">Synced</span>';
+}
+
+VIEWS.visits = () => {
+  const t = tpl();
+  if (!t) {
+    setTop(`<div class="hrow"><h1>Visits</h1>${syncLabel()}</div>`);
+    setMain(`<div class="empty"><b>No template yet</b>${isAdmin() ? 'Create one on the Templates tab.' : 'Your admin hasn’t given you a template yet. It appears here as soon as they do.'}</div>`);
+    $('#fab').hidden = true;
+    return;
+  }
+  renderVisitsTop();
+  let banners = '';
+  const draft = loadDraft();
+  if (draft && tpl(draft.templateId) && !tpl(draft.templateId).archived) {
+    const dt = tpl(draft.templateId);
+    const tf = dt.fields.find(f => f.type === 'text');
+    const name = tf && draft.values[tf.id] ? draft.values[tf.id] : 'no store yet';
+    banners += `<div class="banner"><p><b>Unsaved visit</b> · ${esc(name)}</p><button type="button" class="btn pink" data-act="resume">Continue</button></div>`;
+  }
+  if (isAdmin() && S.oldCount) {
+    banners += `<div class="banner"><p><b>${plural(S.oldCount, 'visit')} from the earlier version</b> are still only on this phone.</p><button type="button" class="btn pink" data-act="import-old">Move them in</button></div>`;
+  }
+  let tipDone = false;
+  try { tipDone = !!localStorage.getItem('shelfie.tipDone'); } catch (e) { tipDone = true; }
+  if (!isStandalone() && !tipDone) {
+    banners += `<div class="banner"><p><b>Put Shelfie on your Home Screen.</b> iPhone: tap Share, then “Add to Home Screen”. Android: menu ⋮ › “Install app”.</p>${S.installEvt ? '<button type="button" class="btn pink" data-act="install">Install</button>' : ''}<button type="button" class="x" data-act="tip-done" aria-label="Dismiss">×</button></div>`;
+  }
+  setMain(`${banners}<div class="search"><input id="q" type="search" placeholder="${isAdmin() ? 'Search store, remarks, ID or person' : 'Search store, remarks or ID'}" value="${esc(S.search)}" autocomplete="off" autocorrect="off" spellcheck="false"></div><div id="vlist"></div>`);
+  renderVisitList();
+};
+function renderVisitsTop() {
+  const t = tpl();
+  if (!t) return;
+  const list = visibleEntries(t.id);
+  const today = dayKey(Date.now());
+  const nToday = list.filter(e => dayKey(whenOf(t, e)) === today).length;
+  const nNew = list.filter(e => !exportedAt(e)).length;
+  const who = isAdmin() ? `<button type="button" class="tchip" data-act="pick-person" aria-label="Choose whose visits to show">${esc(S.person === 'all' ? 'Everyone' : accName(S.person))} ▾</button>` : '';
+  setTop(`<div class="hrow"><h1>Visits</h1>${syncLabel()}</div>
+    <div class="chiprow"><button type="button" class="tchip" data-act="pick-tpl" aria-label="Change template">${esc(t.name)} ▾</button>${who}</div>
+    <div class="stats"><div><b>${nToday}</b><span>today</span></div><div><b class="${nNew ? 'hot' : ''}">${nNew}</b><span>${isAdmin() ? 'not exported' : 'not collected'}</span></div><div><b>${list.length}</b><span>in the list</span></div></div>`);
+}
+
+function entryTitle(t, e) {
+  const f = t.fields.find(x => x.type === 'text' && e.values[x.id]);
+  return f ? e.values[f.id] : (e.code || 'Visit');
+}
+function entrySummary(t, e) {
+  let prod = 0, pcs = 0, ranges = 0, cards = 0, photos = 0;
+  for (const f of t.fields) {
+    const v = e.values[f.id];
+    if (f.type === 'number' && Number(v) > 0) { prod++; pcs += Number(v); }
+    if (f.type === 'scan') asArr(v).forEach(r => { ranges++; cards += rangeCount(r) || 0; });
+    if (f.type === 'photo') photos += photoList(v).length;
+  }
+  const parts = [];
+  if (photos) parts.push(plural(photos, 'photo'));
+  if (prod) parts.push(`${plural(prod, 'product')} · ${pcs} pcs`);
+  if (ranges) parts.push(`${plural(ranges, 'range')}${cards ? ` · ${cards} cards` : ''}`);
+  const rf = t.fields.find(f => f.type === 'longtext' && e.values[f.id]);
+  if (rf) parts.push(`“${e.values[rf.id]}”`);
+  return parts.join('  ·  ') || 'No products entered';
+}
+
+function whenOf(t, e) {
+  const f = t.fields.find(x => x.type === 'datetime' && e.values[x.id]);
+  return f ? Number(e.values[f.id]) : e.createdAt;
+}
+function searchText(t, e) {
+  return t.fields.filter(f => f.type !== 'photo').map(f => asArr(e.values[f.id]).join(' ')).join(' ').toLowerCase() + ' ' + (e.code || '');
+}
+
+function renderVisitList() {
+  const box = $('#vlist');
+  const t = tpl();
+  if (!box || !t) return;
+  const q = S.search.trim().toLowerCase();
+  let list = visibleEntries(t.id).sort((a, b) => whenOf(t, b) - whenOf(t, a));
+  if (q) list = list.filter(e => searchText(t, e).includes(q) || (isAdmin() && accName(e.accountId).toLowerCase().includes(q)));
+  if (!list.length) {
+    box.innerHTML = q ? `<p class="empty">No visits match “${esc(S.search)}”.</p>` : `<div class="empty"><b>No visits yet</b>Tap <b style="display:inline;font-size:inherit">New visit</b> when you reach a store.</div>`;
+    return;
+  }
+  const dd = t.fields.find(f => f.type === 'dropdown');
+  const showWho = isAdmin() && S.person === 'all';
+  let html = '', cur = '';
+  for (const e of list.slice(0, S.limit)) {
+    const when = whenOf(t, e);
+    const k = dayKey(when);
+    if (k !== cur) { cur = k; html += `<h3 class="day">${esc(dayLabel(k))}</h3>`; }
+    const job = dd ? e.values[dd.id] : '';
+    const x = exportedAt(e);
+    const tag = e.pending ? '<span class="tag wait">Waiting to send</span>' : x ? `<span class="tag done">${isAdmin() ? 'Exported' : 'Collected'}</span>` : e.reExport ? `<span class="tag new">Edited · ${isAdmin() ? 'will export again' : 'admin collects again'}</span>` : '<span class="tag new">New</span>';
+    const who = showWho ? `<span class="who">${esc(accName(e.accountId))}</span>` : '';
+    html += `<button type="button" class="visit" data-act="edit" data-id="${esc(e.id)}"><span class="st">${esc(entryTitle(t, e))}${job ? `<span class="pill">${esc(job)}</span>` : ''}</span><span class="tm">${fmtTime(when)}</span><span class="sm">${who}${esc(entrySummary(t, e))}</span><span class="tg">${tag}</span></button>`;
+  }
+  if (list.length > S.limit) html += `<button type="button" class="btn ghost more" data-act="more">Show more (${list.length - S.limit})</button>`;
+  html += '<p class="muted small" style="text-align:center;margin-top:18px">Shows the last 31 days, plus anything not exported yet.</p>';
+  box.innerHTML = html;
+}
+
+VIEWS.export = () => exportViewAdmin(); // helpers have no Export tab
+function adminGroups() {
+  const out = [];
+  for (const a of S.accounts) {
+    for (const t of S.templates) {
+      const fresh = S.entries.filter(e => e.accountId === a.id && e.templateId === t.id && !e.adminExportedAt);
+      if (fresh.length) out.push({ acc: a, t, fresh });
+    }
+  }
+  return out;
+}
+function exportViewAdmin() {
+  setTop(`<h1>Export</h1><p class="sub">One ZIP per person with the visits you haven't exported yet: <b>visit-details.xlsx</b> and a <b>photos</b> folder.</p>`);
+  const groups = adminGroups();
+  const total = groups.reduce((s, g) => s + g.fresh.length, 0);
+  let html = `<div class="card"><div class="exphead"><div><h2>Everyone</h2><p class="muted small">${total ? `${plural(groups.length, 'file')} · ${plural(total, 'visit')}` : 'All caught up'}</p></div><div class="big ${total ? 'hot' : ''}">${total}<small>new</small></div></div>
+    <button type="button" class="btn pink wide" data-act="export-all" ${total ? '' : 'disabled'}>${total ? `Export all (${plural(groups.length, 'file')})` : 'Nothing new to export'}</button>
+    ${total ? '<button type="button" class="link" data-act="export-all-dl">Save files to this device instead of sharing</button>' : ''}</div>`;
+  for (const a of S.accounts) {
+    const rows = S.templates.filter(t => !t.archived || groups.some(g => g.acc.id === a.id && g.t.id === t.id)).filter(t => a.role === 'admin' || (a.templateIds || []).includes(t.id) || groups.some(g => g.acc.id === a.id && g.t.id === t.id));
+    if (!rows.length) continue;
+    html += `<div class="card"><h2>${esc(a.name)}${a.role === 'admin' ? '<span class="on small" style="margin-left:6px">You</span>' : ''}</h2><ul class="hist">${rows.map(t => {
+      const g = groups.find(x => x.acc.id === a.id && x.t.id === t.id);
+      const n = g ? g.fresh.length : 0;
+      const last = S.exports.filter(x => x.accountId === a.id && x.templateId === t.id).sort((p, q) => q.at - p.at)[0];
+      return `<li><div><b>${esc(t.name)} · ${n} new</b><span>${last ? `Last export ${esc(fmtDT(last.at))}` : 'Not exported yet'}</span></div><button type="button" class="btn ghost" data-act="export-one" data-acc="${esc(a.id)}" data-tid="${esc(t.id)}" ${n ? '' : 'disabled'}>Export</button></li>`;
+    }).join('')}</ul></div>`;
+  }
+  html += exportHistory(S.exports);
+  setMain(html);
+}
+function exportHistory(list) {
+  const hist = list.slice().sort((a, b) => b.at - a.at).slice(0, 30);
+  if (!hist.length) return '';
+  return `<h3 class="h">Previous exports</h3><ul class="hist">${hist.map(x => {
+    const t = tpl(x.templateId);
+    const who = isAdmin() ? `${accName(x.accountId)} · ` : '';
+    return `<li><div><b>${esc(fmtDT(x.at))} · ${plural(x.count, 'visit')}</b><span>${esc(who)}${esc(x.fileName)}${t && !isAdmin() && S.templates.length > 1 ? ' · ' + esc(t.name) : ''}</span></div><button type="button" class="btn ghost" data-act="reshare" data-id="${esc(x.id)}">Share again</button></li>`;
+  }).join('')}</ul><p class="muted small">“Share again” rebuilds the same visits as they are now. It doesn't change what counts as new. Photos are kept for 90 days after export.</p>`;
+}
+
+VIEWS.templates = () => {
+  setTop(`<h1>Templates</h1><p class="sub">Each template has its own fields and Excel columns. Helpers only see the ones you give them on the Team tab.</p>`);
+  const active = tpl();
+  const users = t => S.accounts.filter(a => a.role !== 'admin' && (a.templateIds || []).includes(t.id)).map(a => a.name);
+  const card = t => `<button type="button" class="card tpl" data-act="edit-tpl" data-id="${esc(t.id)}"><h2>${esc(t.name)}${active && t.id === active.id ? '<span class="on">In use</span>' : ''}</h2><p class="muted small">${plural(exportCols(t).length + photoFields(t).reduce((n, f) => n + photoMax(f), 0), 'column')} · sheet ${esc(XLSXLite.safeSheetName(t.sheetName || t.name))} · ${users(t).length ? 'helpers: ' + esc(users(t).join(', ')) : 'no helpers yet'}</p></button>`;
+  const removed = S.templates.filter(t => t.archived);
+  setMain(`${liveTemplates().map(card).join('')}
+    <div class="row"><button type="button" class="btn pink" data-act="new-tpl">${svg('plus')} New template</button><button type="button" class="btn ghost" data-act="import-tpl">Import template file</button></div>
+    <p class="muted small" style="margin-top:14px">Products change? Open the template and add, rename, reorder or remove fields. Visits already saved keep their numbers.</p>
+    ${removed.length ? `<h3 class="h">Removed templates</h3><ul class="hist">${removed.map(t => `<li><div><b>${esc(t.name)}</b><span>Hidden from everyone. Its visits are kept.</span></div><button type="button" class="btn ghost" data-act="restore-tpl" data-id="${esc(t.id)}">Bring back</button></li>`).join('')}</ul>` : ''}`);
+};
+
+VIEWS.settings = () => {
+  setTop(`<h1>Settings</h1><p class="sub">Shelfie ${APP_VERSION}</p>`);
+  const s = settings();
+  const a = S.me.account || {};
+  const d = S.me.device || {};
+  setMain(`<div class="card"><h2>${esc(a.name || '')}</h2><p class="muted small">${isAdmin() ? 'Admin: sees and exports everyone’s visits' : 'Helper: adds, edits and sees only this account’s visits. Your admin exports them.'}</p>
+      <p class="muted small">This phone: ${esc(d.name || deviceName())}${d.joinedAt ? `, joined ${esc(fmtDate(d.joinedAt))}` : ''} · ${syncLabel().replace(/<[^>]+>/g, '')}</p></div>
+    <div class="card">
+      <label class="tgl"><span><b>Beep on scan</b><small>Muted when the phone is on silent</small></span><input type="checkbox" data-set="sound" ${s.sound ? 'checked' : ''}></label>
+      <label class="tgl"><span><b>Vibrate on scan</b><small>Android phones only</small></span><input type="checkbox" data-set="vibrate" ${s.vibrate ? 'checked' : ''}></label>
+    </div>
+    <div class="card"><h2>Scanner check</h2><p class="muted small">If scanning won't start, this shows which part is missing or blocked.</p>
+      <div class="row" style="margin-top:12px"><button type="button" class="btn ghost" data-act="check">Check scanner</button></div><div id="chk" class="small"></div></div>
+    ${isAdmin() ? `<div class="card"><h2>Backup</h2><p class="muted small">Saves every template and every visit from everyone into one file. Keep one somewhere safe now and then. Photos are not in this file; they are in each export ZIP.</p>
+      <div class="row" style="margin-top:12px"><button type="button" class="btn pink" data-act="backup">Save backup file</button>${S.oldCount ? '<button type="button" class="btn ghost" data-act="import-old">Move in visits from the earlier version</button>' : ''}</div></div>` : ''}`);
+};
+
+/* ---------------- team (admin) ---------------- */
+const accSort = (a, b) => (a.role === 'admin' ? -1 : b.role === 'admin' ? 1 : String(a.name).localeCompare(String(b.name)));
+VIEWS.team = () => {
+  setTop(`<h1>Team</h1><p class="sub">Add helpers, send their join links and choose which templates they get.</p>`);
+  const cards = S.accounts.slice().sort(accSort).map(a => {
+    const devs = S.devices.filter(d => d.accountId === a.id).length;
+    const tn = (a.templateIds || []).map(id => tpl(id)).filter(t => t && !t.archived).map(t => t.name);
+    const what = a.role === 'admin' ? 'all templates, everyone’s visits' : (tn.length ? tn.join(', ') : 'no template yet');
+    return `<button type="button" class="card tpl" data-act="open-acc" data-id="${esc(a.id)}"><h2>${esc(a.name)}${a.role === 'admin' ? '<span class="on">You · admin</span>' : ''}${a.active === false ? '<span class="off">Switched off</span>' : ''}</h2><p class="muted small">${devs}/${a.maxDevices} ${a.maxDevices === 1 ? 'phone' : 'phones'} · ${esc(what)}</p></button>`;
+  }).join('');
+  setMain(`${cards}<div class="row"><button type="button" class="btn pink" data-act="add-helper">${svg('plus')} Add helper</button></div>`);
+};
+async function addHelper() {
+  const tpls = liveTemplates();
+  const r = await modal({
+    title: 'Add helper',
+    html: `<label class="fld"><span class="lab">Name (shown on their visits and file names)</span><input id="ahName" type="text" placeholder="e.g. Ali, or Team B" autocomplete="off"></label>
+      <label class="fld"><span class="lab">Phones that can use this account</span><select id="ahMax"><option value="1">1 phone</option><option value="2">2 phones (shared team)</option><option value="3">3 phones</option></select></label>
+      <p class="lab" style="margin-top:6px">Templates they can use</p>
+      ${tpls.map((t, i) => `<label class="tgl"><span><b>${esc(t.name)}</b></span><input type="checkbox" data-tpl="${esc(t.id)}" ${i === 0 ? 'checked' : ''}></label>`).join('') || '<p class="muted small">No templates yet. You can add them later.</p>'}
+      <p class="err" id="ahErr"></p>`,
+    buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label: 'Create', primary: true }],
+    onOpen: d => $('#ahName', d).focus(),
+    validate: (id, d) => {
+      if (id !== 'ok') return true;
+      const n = $('#ahName', d).value.trim();
+      if (!n) { $('#ahErr', d).textContent = 'Give the helper a name.'; return false; }
+      if (S.accounts.some(a => a.name.toLowerCase() === n.toLowerCase())) { $('#ahErr', d).textContent = 'Someone already has that name.'; return false; }
+      return true;
+    }
+  });
+  if (r.id !== 'ok') return;
+  const name = $('#ahName', r.el).value.trim();
+  const maxDevices = Number($('#ahMax', r.el).value) || 1;
+  const templateIds = $$('[data-tpl]', r.el).filter(x => x.checked).map(x => x.dataset.tpl);
+  const id = 'h_' + newJoinCode().slice(0, 8).toLowerCase();
+  const code = newJoinCode();
+  const acc = { name, role: 'helper', maxDevices, deviceCount: 0, active: true, templateIds, joinCode: code, createdAt: Date.now() };
+  commit([{ op: 'set', path: `accounts/${id}`, data: acc }, { op: 'set', path: `joinCodes/${code}`, data: { accountId: id, name } }], 'Could not add the helper').catch(() => {});
+  S.accounts.push(Object.assign({ id }, acc));
+  showLink(name, code);
+  scheduleRender();
+}
+async function showLink(name, code) {
+  const link = joinLink(code);
+  const r = await modal({
+    title: `${name}'s join link`,
+    html: `<p>Send this link to ${esc(name)}. Opening it lets a phone join this account.</p><p class="linkbox">${esc(link)}</p><p class="muted small">On iPhone it shows the code ${esc(fmtCode(code))} to paste into Shelfie after adding it to the Home Screen.</p>`,
+    buttons: [{ id: 'copy', label: 'Copy link' }, { id: 'share', label: 'Share', primary: true }]
+  });
+  if (r.id === 'copy') copyText(link, 'Link copied');
+  if (r.id === 'share') shareLink(name, link);
+}
+function copyText(text, done) {
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(() => toast(done), () => toast('Could not copy. Press and hold the link to copy it.'));
+  else toast('Could not copy. Press and hold the link to copy it.');
+}
+function shareLink(name, link) {
+  if (navigator.share) navigator.share({ title: 'Shelfie', text: `Join Shelfie as ${name}:`, url: link }).catch(err => { if (!err || err.name !== 'AbortError') copyText(link, 'Link copied'); });
+  else copyText(link, 'Link copied');
+}
+
+let AE = null;
+function openAccount(id) {
+  const a = S.accounts.find(x => x.id === id);
+  if (!a) return;
+  AE = { id, a: clone(a), dirty: false };
+  renderAE();
+}
+function renderAE() {
+  const a = AE.a, adm = a.role === 'admin';
+  const devs = S.devices.filter(d => d.accountId === AE.id).sort((x, y) => (y.lastSeen || 0) - (x.lastSeen || 0));
+  const link = joinLink(a.joinCode);
+  const tpls = S.templates.filter(t => !t.archived);
+  const html = `<div class="pbar"><button type="button" data-act="ae-cancel">Cancel</button><h2>${adm ? 'Admin account' : 'Helper'}</h2><button type="button" class="save" data-act="ae-save">Save</button></div>
+    <div class="pbody"><div class="pin" id="aeForm">
+      ${a.active === false ? '<p class="note">This account is switched off. Its phones can’t open or send visits until you switch it back on.</p>' : ''}
+      <label class="fld"><span class="lab">Name</span><input id="aeName" type="text" value="${esc(a.name)}" autocomplete="off"></label>
+      ${adm ? '<p class="muted small">Your admin link works on up to 2 phones or computers.</p>' : `<label class="fld"><span class="lab">Phones that can use this account</span><select id="aeMax">${[1, 2, 3, 4, 5].map(n => `<option value="${n}" ${a.maxDevices === n ? 'selected' : ''}>${n === 1 ? '1 phone' : n + ' phones'}</option>`).join('')}</select></label>
+      <h3 class="sec">Templates</h3>${tpls.map(t => `<label class="tgl"><span><b>${esc(t.name)}</b></span><input type="checkbox" data-tpl="${esc(t.id)}" ${(a.templateIds || []).includes(t.id) ? 'checked' : ''}></label>`).join('') || '<p class="muted small">No templates yet.</p>'}`}
+      <h3 class="sec">${adm ? 'Admin link' : 'Join link'}</h3>
+      <p class="linkbox">${esc(link)}</p>
+      <div class="row"><button type="button" class="btn ghost" data-act="copy-link">Copy link</button><button type="button" class="btn pink" data-act="share-link">Share</button></div>
+      <button type="button" class="link" data-act="new-link">Make a new link (the old one stops working)</button>
+      ${adm ? '<p class="muted small">Anyone with the admin link can see and change everything. Keep it to yourself.</p>' : ''}
+      <h3 class="sec">Phones (${devs.length} of ${adm ? 2 : a.maxDevices})</h3>
+      ${devs.length ? `<ul class="hist">${devs.map(d => `<li><div><b>${esc(d.name || 'Phone')}${d.id === S.uid ? ' (this one)' : ''}</b><span>Joined ${esc(fmtDate(d.joinedAt || Date.now()))} · last used ${esc(fmtDT(d.lastSeen || d.joinedAt || Date.now()))}</span></div><button type="button" class="btn ghost" data-act="remove-dev" data-id="${esc(d.id)}">Remove</button></li>`).join('')}</ul>` : '<p class="muted small">No phones yet. Send the link.</p>'}
+      ${adm ? '' : `<div class="delrow"><button type="button" class="btn ${a.active === false ? 'pink' : 'danger'} wide" data-act="toggle-acc">${a.active === false ? 'Switch this account back on' : 'Switch this account off'}</button></div>`}
+    </div></div>`;
+  const body = $('#panel .pbody');
+  const keep = panelOpen && body ? body.scrollTop : 0;
+  openPanel(html, () => leaveAE());
+  const nb = $('#panel .pbody');
+  if (nb) nb.scrollTop = keep;
+}
+function readAE() {
+  const a = AE.a;
+  const n = $('#aeName');
+  if (n) a.name = n.value.trim() || a.name;
+  const m = $('#aeMax');
+  if (m) a.maxDevices = Number(m.value) || 1;
+  if (a.role !== 'admin') a.templateIds = $$('#aeForm [data-tpl]').filter(x => x.checked).map(x => x.dataset.tpl);
+}
+function saveAE() {
+  readAE();
+  const a = AE.a;
+  if (!a.name) { toast('Give the account a name'); return; }
+  if (S.accounts.some(x => x.id !== AE.id && x.name.toLowerCase() === a.name.toLowerCase())) { toast('Someone already has that name'); return; }
+  const data = { name: a.name };
+  if (a.role !== 'admin') { data.maxDevices = a.maxDevices; data.templateIds = a.templateIds; }
+  commit([{ op: 'update', path: `accounts/${AE.id}`, data }, { op: 'update', path: `joinCodes/${a.joinCode}`, data: { name: a.name } }], 'Could not save the account').catch(() => {});
+  const i = S.accounts.findIndex(x => x.id === AE.id);
+  if (i >= 0) S.accounts[i] = Object.assign({}, S.accounts[i], data);
+  AE = null;
+  closePanel();
+  show(S.view);
+  toast(`${a.name} saved`);
+}
+async function leaveAE() {
+  readAE();
+  const orig = S.accounts.find(x => x.id === (AE && AE.id));
+  const changed = AE && orig && (orig.name !== AE.a.name || orig.maxDevices !== AE.a.maxDevices || JSON.stringify(orig.templateIds || []) !== JSON.stringify(AE.a.templateIds || []));
+  if (changed && !(await confirmBox('Discard changes?', 'Your changes to this account will be lost.', 'Discard', true))) return;
+  AE = null;
+  closePanel();
+}
+async function newLink() {
+  const a = AE.a;
+  if (!(await confirmBox('Make a new link?', `The current link stops working at once. Phones already joined stay joined. You'll need to send ${a.name} the new link.`, 'Make new link'))) return;
+  readAE();
+  const code = newJoinCode();
+  commit([{ op: 'delete', path: `joinCodes/${a.joinCode}` }, { op: 'set', path: `joinCodes/${code}`, data: { accountId: AE.id, name: a.name } }, { op: 'update', path: `accounts/${AE.id}`, data: { joinCode: code } }], 'Could not make a new link').catch(() => {});
+  a.joinCode = code;
+  const o = S.accounts.find(x => x.id === AE.id);
+  if (o) o.joinCode = code;
+  renderAE();
+  toast('New link ready');
+}
+async function removeDevice(devId) {
+  const d = S.devices.find(x => x.id === devId);
+  if (!d) return;
+  const self = devId === S.uid;
+  if (!(await confirmBox(self ? 'Remove this phone?' : `Remove ${d.name || 'this phone'}?`, self ? 'This phone will be signed out of Shelfie. You can join again with the admin link.' : 'It stops getting and sending visits at once. Its visits already sent are kept. It can join again with the link.', 'Remove', true))) return;
+  readAE();
+  commit([{ op: 'delete', path: `devices/${devId}` }, { op: 'update', path: `accounts/${d.accountId}`, data: { deviceCount: { __inc: -1 } } }], 'Could not remove the phone').catch(() => {});
+  S.devices = S.devices.filter(x => x.id !== devId);
+  if (AE) renderAE();
+  toast('Phone removed');
+}
+async function toggleAccount() {
+  const a = AE.a, off = a.active !== false;
+  if (off && !(await confirmBox(`Switch ${a.name} off?`, 'Their phones stop working at once. Their visits are kept and you can still export them. You can switch the account back on later.', 'Switch off', true))) return;
+  readAE();
+  commit([{ op: 'update', path: `accounts/${AE.id}`, data: { active: !off } }], 'Could not change the account').catch(() => {});
+  a.active = !off;
+  const o = S.accounts.find(x => x.id === AE.id);
+  if (o) o.active = !off;
+  renderAE();
+  toast(off ? `${a.name} switched off` : `${a.name} switched on`);
+}
+async function pickPerson() {
+  const t = tpl();
+  const count = id => (t ? entriesOf(t.id).filter(e => id === 'all' || e.accountId === id).length : 0);
+  const r = await modal({
+    title: 'Whose visits?',
+    html: [{ id: 'all', name: 'Everyone' }].concat(S.accounts.slice().sort(accSort)).map(a => `<button type="button" class="opt ${S.person === a.id ? 'sel' : ''}" data-m="p:${esc(a.id)}">${esc(a.name)}<span class="muted small" style="margin-left:auto">${plural(count(a.id), 'visit')}</span></button>`).join(''),
+    buttons: [{ id: 'cancel', label: 'Close' }]
+  });
+  if (r.id.startsWith('p:')) { S.person = r.id.slice(2); S.search = ''; VIEWS.visits(); }
+}
+
+/* ---------------- drafts ---------------- */
+const DRAFT_KEY = 'shelfie.draft';
+function loadDraft() { try { return JSON.parse(localStorage.getItem(DRAFT_KEY) || 'null'); } catch (e) { return null; } }
+let draftTimer = null;
+// Drafts keep the new photos too (as text), so a visit survives the phone closing the app.
+function saveDraft(now) {
+  if (!F || !F.isNew) return;
+  const snap = { templateId: F.t.id, values: F.values, dtEdited: F.dtEdited, photos: F.newPhotos || {} };
+  const write = () => {
+    const photos = {};
+    Object.keys(snap.photos).forEach(id => { const p = snap.photos[id]; if (!p.b64) p.b64 = u8ToB64(p.u8); photos[id] = { b64: p.b64, w: p.w, h: p.h, at: p.at, lat: p.lat, lng: p.lng }; });
+    const base = { templateId: snap.templateId, values: snap.values, dtEdited: snap.dtEdited, at: Date.now() };
+    try { localStorage.setItem(DRAFT_KEY, JSON.stringify(Object.assign({}, base, { photos }))); }
+    catch (e) { try { localStorage.setItem(DRAFT_KEY, JSON.stringify(base)); } catch (e2) { /* storage full */ } }
+  };
+  clearTimeout(draftTimer);
+  if (now) write(); else draftTimer = setTimeout(write, 400);
+}
+
+function clearDraft() { clearTimeout(draftTimer); try { localStorage.removeItem(DRAFT_KEY); } catch (e) { /* ignore */ } }
+
+/* ---------------- panel (full-screen sheet) ---------------- */
+let panelOpen = false, closingByCode = false, onPanelBack = null;
+function openPanel(html, onBack) {
+  const p = $('#panel');
+  p.innerHTML = html;
+  p.hidden = false;
+  document.body.classList.add('locked');
+  if (!panelOpen) history.pushState({ omniPanel: 1 }, '');
+  panelOpen = true;
+  onPanelBack = onBack;
+  const b = p.querySelector('.pbody');
+  if (b) b.scrollTop = 0;
+}
+function closePanel() {
+  if (!panelOpen) return;
+  panelOpen = false;
+  onPanelBack = null;
+  const p = $('#panel');
+  p.hidden = true;
+  p.innerHTML = '';
+  document.body.classList.remove('locked');
+  if (history.state && history.state.omniPanel) { closingByCode = true; history.back(); }
+  if (renderPending) scheduleRender();
+}
+
+window.addEventListener('popstate', () => {
+  if (closingByCode) { closingByCode = false; return; }
+  const d = $('#dlg');
+  if (d.open) { d.close(); if (modalResolve) { const r = modalResolve; modalResolve = null; r({ id: 'cancel', el: d }); } history.pushState({ omniPanel: 1 }, ''); return; }
+  if (!$('#scanner').hidden) { closeScanner(); history.pushState({ omniPanel: 1 }, ''); return; }
+  if (panelOpen) { history.pushState({ omniPanel: 1 }, ''); if (onPanelBack) onPanelBack(); }
+});
+
+/* ---------------- visit form ---------------- */
+let F = null;
+
+function openEntry(entryId, fromDraft) {
+  const existing = entryId ? S.entries.find(e => e.id === entryId) : null;
+  if (entryId && !existing) { toast('That visit is no longer available'); return; }
+  const t = existing ? tpl(existing.templateId) : (fromDraft ? tpl(fromDraft.templateId) : tpl());
+  if (!t) { toast(existing ? 'That visit’s template isn’t available on this phone' : 'No template to record with yet'); return; }
+  F = { t, id: existing ? existing.id : null, isNew: !existing, values: {}, newPhotos: {}, dirty: false, dtEdited: false, gps: null, gpsErr: null, gpsWatch: null, gpsWaiters: [], clock: null, exportedAt: existing ? exportedAt(existing) : null, entry: existing };
+  if (existing) {
+    F.values = clone(existing.values || {});
+  } else if (fromDraft) {
+    F.values = clone(fromDraft.values);
+    F.dtEdited = !!fromDraft.dtEdited;
+    F.dirty = true;
+    // photos kept in the draft come back; any that didn't fit in the draft are dropped from the list
+    const kept = fromDraft.photos || {};
+    Object.keys(kept).forEach(id => { const p = kept[id]; try { const u8 = b64ToU8(p.b64); F.newPhotos[id] = { u8, b64: p.b64, w: p.w, h: p.h, at: p.at, lat: p.lat, lng: p.lng }; PH.urls[id] = blobUrl(u8); } catch (e) { /* bad copy */ } });
+    photoFields(t).forEach(f => { F.values[f.id] = photoList(F.values[f.id]).filter(p => F.newPhotos[p.id]); });
+  } else {
+    const last = S.meta.lastChoice || {};
+    for (const f of t.fields) {
+      if (f.type === 'autoid') F.values[f.id] = newCode();
+      if (f.type === 'dropdown') {
+        const opts = f.options || [];
+        if (f.remember && last[f.id] && opts.includes(last[f.id])) F.values[f.id] = last[f.id];
+        else if (f.default && opts.includes(f.default)) F.values[f.id] = f.default;
+      }
+    }
+  }
+  for (const f of t.fields) if (f.type === 'autoid' && !F.values[f.id]) F.values[f.id] = newCode();
+  openPanel(formHTML(), () => leaveForm());
+  $$('#panel .scanf').forEach(el => renderScanField(el.dataset.f));
+  $$('#panel .photof').forEach(el => renderPhotoField(el.dataset.f));
+  t.fields.filter(f => f.type === 'scan').forEach(f => getDetector(f.rule).catch(() => {}));
+  if (F.isNew && t.fields.some(f => f.type === 'gps' || f.type === 'photo')) startGps();
+  if (F.isNew) F.clock = setInterval(updateDtChip, 15000);
+  if (F.isNew && !fromDraft) {
+    const first = $('#panel [data-fid]');
+    if (first && first.tagName === 'INPUT' && !('ontouchstart' in window)) first.focus();
+  }
+}
+
+function formHTML() {
+  const t = F.t, e = F.entry;
+  let chips = t.fields.filter(f => (TYPES[f.type] || {}).auto).map(f => {
+    if (f.type === 'autoid') return `<span class="chip">ID <b>${esc(F.values[f.id])}</b></span>`;
+    if (f.type === 'gps') return `<button type="button" class="chip" id="gpsChip" data-act="gps">${esc(gpsLabel().text)}</button>`;
+    if (f.type === 'datetime') return `<button type="button" class="chip" id="dtChip" data-act="dt" data-fid="${esc(f.id)}">${esc(dtLabel(f))}</button>`;
+    return '';
+  }).join('');
+  if (e && isAdmin() && e.accountId !== myAcc()) chips = `<span class="chip">By <b>${esc(accName(e.accountId))}</b></span>` + chips;
+  let body = '', grid = [];
+  const flush = () => { if (grid.length) { body += `<div class="qgrid">${grid.join('')}</div>`; grid = []; } };
+  for (const f of t.fields) {
+    if (f.type === 'number') { grid.push(fieldHTML(f)); continue; }
+    flush();
+    body += fieldHTML(f);
+  }
+  flush();
+  let note = !F.isNew && F.exportedAt ? (isAdmin() ? `<p class="note">Exported on ${esc(fmtDT(F.exportedAt))}. If you save changes, this visit goes into the next export again.</p>` : `<p class="note">Your admin collected this visit on ${esc(fmtDT(F.exportedAt))}. If you save changes, they collect it again.</p>`) : '';
+  const locked = e && !isAdmin() && e.adminExportedAt;
+  if (locked) note += '<p class="note">It can’t be deleted now, but you can still edit it.</p>';
+  return `<div class="pbar"><button type="button" data-act="form-cancel">Cancel</button><h2>${F.isNew ? 'New visit' : 'Edit visit'}</h2><button type="button" class="save" data-act="form-save">Save</button></div>
+    ${chips ? `<div class="strip">${chips}</div>` : ''}
+    <div class="pbody"><div class="pin" id="form">${note}${body}
+      <button type="button" class="btn pink wide" data-act="form-save" style="margin-top:18px">Save visit</button>
+      ${F.isNew || locked ? '' : '<div class="delrow"><button type="button" class="btn danger wide" data-act="form-delete">Delete this visit</button></div>'}
+    </div></div>`;
+}
+
+function fieldHTML(f) {
+  const v = F.values[f.id];
+  const req = f.required ? '<span class="req" aria-label="required">*</span>' : '';
+  const id = `in_${f.id}`;
+  switch (f.type) {
+    case 'text': {
+      let dl = '';
+      if (f.suggest) {
+        const seen = new Set();
+        S.entries.filter(e => e.templateId === F.t.id).sort((a, b) => b.createdAt - a.createdAt).forEach(e => { const x = e.values[f.id]; if (x && seen.size < 300) seen.add(String(x)); });
+        dl = `<datalist id="dl_${esc(f.id)}">${[...seen].map(x => `<option value="${esc(x)}">`).join('')}</datalist>`;
+      }
+      return `<label class="fld" data-f="${esc(f.id)}"><span class="lab">${esc(f.label)}${req}</span><input id="${esc(id)}" data-fid="${esc(f.id)}" type="text" value="${esc(v)}" autocomplete="off" autocorrect="off" spellcheck="false" ${f.caps ? 'autocapitalize="characters"' : ''} ${f.suggest ? `list="dl_${esc(f.id)}"` : ''} enterkeyhint="next"></label>${dl}`;
+    }
+    case 'dropdown': {
+      const opts = (f.options || []).map(o => `<option value="${esc(o)}" ${o === v ? 'selected' : ''}>${esc(o)}</option>`).join('');
+      return `<label class="fld" data-f="${esc(f.id)}"><span class="lab">${esc(f.label)}${req}</span><select id="${esc(id)}" data-fid="${esc(f.id)}"><option value="">Choose…</option>${opts}</select></label>`;
+    }
+    case 'longtext':
+      return `<label class="fld" data-f="${esc(f.id)}"><span class="lab">${esc(f.label)}${req}</span><textarea id="${esc(id)}" data-fid="${esc(f.id)}" rows="2" autocomplete="off">${esc(v)}</textarea></label>`;
+    case 'number': {
+      const has = v !== undefined && v !== null && v !== '';
+      return `<label class="qty${has ? ' has' : ''}" data-f="${esc(f.id)}"><span>${esc(f.label)}${req}</span><input id="${esc(id)}" data-fid="${esc(f.id)}" type="text" placeholder="${f.blankZero === false ? '' : '0'}" inputmode="${f.decimals ? 'decimal' : 'numeric'}" ${f.decimals ? '' : 'pattern="[0-9]*"'} value="${esc(v)}" autocomplete="off" enterkeyhint="next" aria-label="${esc(f.label)}"></label>`;
+    }
+    case 'scan':
+      return `<div class="scanf" data-f="${esc(f.id)}"><div class="scanhead"><span class="lab">${esc(f.label)}${req}</span><span class="cnt" id="cnt_${esc(f.id)}"></span></div><ul class="ranges" id="sl_${esc(f.id)}"></ul>
+        <div class="scanbtns"><button type="button" class="btn pink" data-act="scan" data-fid="${esc(f.id)}">${svg('scan')} Scan</button><button type="button" class="btn ghost" data-act="type-scan" data-fid="${esc(f.id)}">Type</button></div></div>`;
+    case 'photo':
+      return `<div class="photof" data-f="${esc(f.id)}"><div class="scanhead"><span class="lab">${esc(f.label)}<span class="req" aria-label="required">*</span></span><span class="cnt" id="pc_${esc(f.id)}"></span></div><div class="pgrid" id="pg_${esc(f.id)}"></div>
+        <label class="btn pink pbtn" id="pb_${esc(f.id)}" data-pguard="1">${svg('camera')} Take photo<input type="file" accept="image/*" capture="environment" data-photo="${esc(f.id)}" class="vh" tabindex="-1"></label></div>`;
+    case 'section':
+      return `<h3 class="sec">${esc(f.label)}</h3>`;
+    default:
+      return '';
+  }
+}
+
+function renderScanField(fid) {
+  const f = F.t.fields.find(x => x.id === fid);
+  const list = asArr(F.values[fid]);
+  const ul = $('#sl_' + CSS.escape(fid));
+  if (!ul) return;
+  ul.innerHTML = list.map((r, i) => { const n = rangeCount(r); return `<li><code>${esc(r)}</code>${n && f.rule === 'serial' ? `<small>${n} cards</small>` : ''}<button type="button" data-act="unscan" data-fid="${esc(fid)}" data-i="${i}" aria-label="Remove ${esc(r)}">×</button></li>`; }).join('');
+  const total = list.reduce((s, r) => s + (rangeCount(r) || 0), 0);
+  const cnt = $('#cnt_' + CSS.escape(fid));
+  if (cnt) cnt.textContent = list.length ? `${plural(list.length, 'range')}${f.rule === 'serial' && total ? ` · ${total} cards` : ''}` : '';
+  const box = ul.closest('.scanf');
+  box.classList.toggle('has', list.length > 0);
+  if (list.length) box.classList.remove('bad');
+}
+
+/* ---------------- photos ---------------- */
+// Each photo is taken with the camera, shrunk and stamped on the phone, then saved as its own
+// small record next to the visit (accounts/{account}/photos/{id}). The visit only lists the ids.
+const PH = { urls: {}, gone: new Set(), loading: new Set() };
+function u8ToB64(u8) { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); }
+function b64ToU8(b) { const s = atob(b); const u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u; }
+const blobUrl = u8 => URL.createObjectURL(new Blob([u8], { type: 'image/jpeg' }));
+function storeValue() {
+  const f = F && F.t.fields.find(x => x.type === 'text');
+  return f ? String(F.values[f.id] || '').trim().toUpperCase() : '';
+}
+function stampWhen(ms) { const d = new Date(ms); return `${d.getDate()} ${MON[d.getMonth()]} ${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`; }
+function renderPhotoField(fid) {
+  const f = F.t.fields.find(x => x.id === fid);
+  const grid = $('#pg_' + CSS.escape(fid));
+  if (!f || !grid) return;
+  const list = photoList(F.values[fid]), mn = photoMin(f), mx = photoMax(f);
+  grid.innerHTML = list.map((p, i) => `<div class="thumb"><button type="button" class="tview" data-act="view-photo" data-fid="${esc(fid)}" data-i="${i}" aria-label="View photo ${i + 1}">${PH.urls[p.id] ? `<img src="${PH.urls[p.id]}" alt="">` : `<span class="tload">${PH.gone.has(p.id) ? 'Cleared after export' : 'Loading…'}</span>`}</button><button type="button" class="tdel" data-act="del-photo" data-fid="${esc(fid)}" data-i="${i}" aria-label="Delete photo ${i + 1}">×</button></div>`).join('');
+  const cnt = $('#pc_' + CSS.escape(fid));
+  if (cnt) cnt.textContent = `${list.length} of ${mx} · at least ${mn}`;
+  const btn = $('#pb_' + CSS.escape(fid));
+  if (btn) btn.hidden = list.length >= mx;
+  const box = grid.closest('.photof');
+  box.classList.toggle('has', list.length >= mn);
+  if (list.length >= mn) box.classList.remove('bad');
+  const acc = F.entry ? F.entry.accountId : myAcc();
+  list.forEach(p => { if (!PH.urls[p.id] && !PH.gone.has(p.id)) loadPhoto(acc, p.id, fid); });
+}
+async function loadPhoto(acc, id, fid) {
+  if (PH.loading.has(id)) return;
+  PH.loading.add(id);
+  try {
+    const d = await withTimeout(Cloud.get(photoPath(acc, id)), 15000);
+    const u8 = d && Cloud.toBytes(d.data);
+    if (u8) PH.urls[id] = blobUrl(u8); else PH.gone.add(id);
+  } catch (e) { /* offline: shown again next time */ }
+  PH.loading.delete(id);
+  if (F && $('#pg_' + CSS.escape(fid))) renderPhotoField(fid);
+}
+// Proof photos must come from the camera, and the store number goes on the photo.
+function photoGuard(e) {
+  if (!F) return false;
+  if (storeValue() || !F.t.fields.some(x => x.type === 'text')) {
+    if (!F.isNew && F.gpsWatch == null) startGps();
+    return true;
+  }
+  e.preventDefault();
+  toast('Type the store number first. It goes on the photo.');
+  const f = F.t.fields.find(x => x.type === 'text');
+  const el = f && $('#in_' + CSS.escape(f.id));
+  if (el) el.focus();
+  return false;
+}
+async function onPhotoPicked(input) {
+  const fid = input.dataset.photo;
+  const f = F && F.t.fields.find(x => x.id === fid);
+  const file = input.files && input.files[0];
+  input.value = '';
+  if (!f || !file) return;
+  if (file.lastModified && Math.abs(Date.now() - file.lastModified) > 10 * 60 * 1000) {
+    await modal({ title: 'Use the camera', html: '<p>That photo wasn’t just taken. Proof photos must come straight from the camera. Tap <b>Take photo</b> and take a new one.</p>' });
+    return;
+  }
+  if (photoList(F.values[fid]).length >= photoMax(f)) return;
+  const at = Date.now(), g = F.gps && F.gps.coords;
+  const lines = [stampWhen(at) + (storeValue() ? ` · Store ${storeValue()}` : ''), g ? `GPS ${g.latitude.toFixed(5)}, ${g.longitude.toFixed(5)}` : 'GPS not available'];
+  toast('Adding photo…');
+  let out;
+  try { out = await processPhoto(file, lines); } catch (e) { toast('Could not read that photo. Please take it again.'); return; }
+  if (!F) return;
+  const id = uid('p_');
+  PH.urls[id] = out.url;
+  F.newPhotos[id] = { u8: out.u8, w: out.w, h: out.h, at, lat: g ? g.latitude : null, lng: g ? g.longitude : null };
+  F.values[fid] = photoList(F.values[fid]).concat([{ id, at, size: out.u8.length }]);
+  F.dirty = true;
+  saveDraft();
+  renderPhotoField(fid);
+  toast('Photo added');
+}
+const toJpeg = (c, q) => new Promise(res => c.toBlob(res, 'image/jpeg', q));
+// Shrinks to 1280 px on the long side and stamps the bottom with date, time, store and GPS.
+async function processPhoto(file, lines) {
+  const src = URL.createObjectURL(file);
+  const img = new Image();
+  img.src = src;
+  try { await img.decode(); } finally { setTimeout(() => URL.revokeObjectURL(src), 1000); }
+  const k = Math.min(1, 1280 / Math.max(img.naturalWidth, img.naturalHeight));
+  const w = Math.max(1, Math.round(img.naturalWidth * k)), h = Math.max(1, Math.round(img.naturalHeight * k));
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const x = c.getContext('2d');
+  x.drawImage(img, 0, 0, w, h);
+  const fs = Math.max(14, Math.round(Math.min(w, h) * 0.034)), padding = Math.round(fs * 0.55), lh = Math.round(fs * 1.3);
+  const band = lh * lines.length + padding * 2;
+  x.fillStyle = 'rgba(0,0,0,0.58)';
+  x.fillRect(0, h - band, w, band);
+  x.fillStyle = '#ffffff';
+  x.textBaseline = 'top';
+  x.font = `600 ${fs}px -apple-system, "Segoe UI", Roboto, Arial, sans-serif`;
+  lines.forEach((t, i) => x.fillText(t, padding, h - band + padding + i * lh));
+  let q = 0.72, blob = await toJpeg(c, q);
+  while (blob && blob.size > 700 * 1024 && q > 0.4) { q -= 0.12; blob = await toJpeg(c, q); }
+  if (!blob) throw new Error('could not encode');
+  const u8 = new Uint8Array(await blob.arrayBuffer());
+  return { u8, w, h, url: blobUrl(u8) };
+}
+function viewPhoto(fid, i) {
+  const p = photoList(F && F.values[fid])[i];
+  if (!p) return;
+  const url = PH.urls[p.id];
+  if (!url) { toast(PH.gone.has(p.id) ? 'This photo was cleared 90 days after it was exported' : 'The photo is still loading'); return; }
+  modal({ title: `Photo ${i + 1}`, html: `<img class="pfull" src="${url}" alt="Photo ${i + 1}"><p class="muted small">Taken ${esc(fmtDT(p.at))}</p>`, buttons: [{ id: 'ok', label: 'Close', primary: true }] });
+}
+function removePhoto(fid, i) {
+  const list = photoList(F.values[fid]).slice();
+  const [p] = list.splice(i, 1);
+  if (!p) return;
+  delete F.newPhotos[p.id];
+  F.values[fid] = list;
+  F.dirty = true;
+  saveDraft();
+  renderPhotoField(fid);
+}
+// Photo records to write or delete when a visit is saved (or deleted). A helper can't delete a photo
+// the admin already exported; it stays until the 90-day clean-up removes it.
+function photoOps(e, t, oldVals, oldEntry) {
+  const out = new Set(isAdmin() ? [] : ((oldEntry && oldEntry.photosOut) || []));
+  const fresh = (F && F.newPhotos) || {};
+  const now = new Map(), before = new Set(), ops = [];
+  photoFields(t).forEach(f => {
+    photoList(e.values[f.id]).forEach(p => now.set(p.id, f.id));
+    photoList(oldVals && oldVals[f.id]).forEach(p => before.add(p.id));
+  });
+  Object.keys(fresh).forEach(id => {
+    if (!now.has(id)) return;
+    const p = fresh[id];
+    ops.push({ op: 'set', path: photoPath(e.accountId, id), data: { visitId: e.id, fieldId: now.get(id), data: Cloud.bytes(p.u8), takenAt: p.at, lat: p.lat, lng: p.lng, w: p.w, h: p.h, size: p.u8.length, by: S.uid, createdAt: Date.now(), adminExportedAt: null } });
+  });
+  before.forEach(id => { if (!now.has(id) && !out.has(id)) ops.push({ op: 'delete', path: photoPath(e.accountId, id) }); });
+  return ops;
+}
+async function photoBytes(acc, id) {
+  if (PH.gone.has(id)) return null;
+  const d = await Cloud.get(photoPath(acc, id));
+  return d ? Cloud.toBytes(d.data) : null;
+}
+// One ZIP: visit-details.xlsx (photo columns at the end, as links) plus a photos folder.
+async function buildZip(t, entries, zipName) {
+  const list = entries.slice().sort((a, b) => a.createdAt - b.createdAt);
+  const cols = exportCols(t), pf = photoFields(t);
+  const headers = cols.map(f => f.label);
+  pf.forEach(f => { for (let i = 1; i <= photoMax(f); i++) headers.push(`${f.label} ${i}`); });
+  const seen = {}, files = [], photoIds = [], rows = [];
+  for (const e of list) {
+    const row = cols.map(f => cellFor(f, e.values[f.id]));
+    const d = new Date(whenOf(t, e));
+    const store = String(entryTitle(t, e)).replace(/[\\/:*?"<>|\s]+/g, '-').replace(/^-+|-+$/g, '') || 'visit';
+    let base = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${store}`;
+    seen[base] = (seen[base] || 0) + 1;
+    if (seen[base] > 1) base += String.fromCharCode(96 + seen[base]); // same store again that day: b, c, …
+    let k = 0;
+    for (const f of pf) {
+      const ps = photoList(e.values[f.id]);
+      for (let i = 0; i < photoMax(f); i++) {
+        const p = ps[i];
+        if (!p) { row.push(null); continue; }
+        k++;
+        const name = `${base}${k > 1 ? '_' + k : ''}.jpg`;
+        const u8 = await photoBytes(e.accountId, p.id);
+        if (u8) { files.push({ name: 'photos/' + name, data: u8 }); photoIds.push({ acc: e.accountId, id: p.id, visit: e.id }); row.push({ s: name, link: 'photos/' + name }); }
+        else row.push({ s: `${name} (cleared)` });
+      }
+    }
+    rows.push(row);
+  }
+  const xlsx = XLSXLite.build({ sheetName: XLSXLite.safeSheetName(t.sheetName || t.name), headers, rows });
+  const zip = XLSXLite.zip([{ name: 'visit-details.xlsx', data: xlsx }].concat(files));
+  return { file: new File([zip], zipName, { type: 'application/zip' }), photoIds, photoCount: files.length };
+}
+// Admin, about once a day: removes photos exported more than 90 days ago. Never touches unexported photos.
+async function cleanupPhotos() {
+  if (!isAdmin() || Date.now() - LS.get('lastCleanup', 0) < 864e5) return;
+  LS.set('lastCleanup', Date.now());
+  const cut = Date.now() - 90 * 864e5;
+  for (const a of S.accounts) {
+    try {
+      const rows = await withTimeout(Cloud.query(`accounts/${a.id}/photos`, [['adminExportedAt', '<=', cut]], null, 300), 20000);
+      if (rows.length) await commit(rows.map(r => ({ op: 'delete', path: photoPath(a.id, r.id) })), 'Could not clear old photos');
+    } catch (e) { /* tried again next time */ }
+  }
+}
+
+function dtLabel(f) {
+  const v = F.values[f.id];
+  if (F.isNew && !F.dtEdited) return `Time ${fmtTime(Date.now())} (when saved)`;
+  return v ? fmtDT(v) : 'Set time';
+}
+function updateDtChip() {
+  const c = $('#dtChip');
+  if (!c || !F) return;
+  const f = F.t.fields.find(x => x.id === c.dataset.fid);
+  if (f) c.textContent = dtLabel(f);
+}
+
+function gpsLabel() {
+  if (!F) return { text: '', cls: '' };
+  if (!F.isNew) {
+    const f = F.t.fields.find(x => x.type === 'gps');
+    const v = f && F.values[f.id];
+    return v ? { text: `GPS ${v}`, cls: 'ok' } : { text: 'No location · tap to add', cls: 'bad' };
+  }
+  if (!('geolocation' in navigator)) return { text: 'GPS not available', cls: 'bad' };
+  if (F.gps) return { text: `GPS ±${Math.round(F.gps.coords.accuracy)} m`, cls: F.gps.coords.accuracy <= 50 ? 'ok' : 'wait' };
+  if (F.gpsErr) return { text: F.gpsErr.code === 1 ? 'Location blocked · tap for help' : 'No GPS yet · tap to retry', cls: 'bad' };
+  return { text: 'Finding location…', cls: 'wait' };
+}
+function updateGpsChip() {
+  const c = $('#gpsChip');
+  if (!c) return;
+  const g = gpsLabel();
+  c.textContent = g.text;
+  c.className = 'chip ' + g.cls;
+}
+function startGps() {
+  if (!('geolocation' in navigator)) { updateGpsChip(); return; }
+  stopGps();
+  F.gpsErr = null;
+  updateGpsChip();
+  F.gpsWatch = navigator.geolocation.watchPosition(p => {
+    if (!F) return;
+    if (!F.gps || p.coords.accuracy <= F.gps.coords.accuracy * 1.5 || p.timestamp - F.gps.timestamp > 20000) F.gps = p;
+    F.gpsErr = null;
+    updateGpsChip();
+    F.gpsWaiters.splice(0).forEach(fn => fn());
+  }, err => {
+    if (!F) return;
+    F.gpsErr = err;
+    updateGpsChip();
+    if (err.code === 1) F.gpsWaiters.splice(0).forEach(fn => fn());
+  }, { enableHighAccuracy: true, maximumAge: 15000, timeout: 20000 });
+}
+function stopGps() {
+  if (F && F.gpsWatch != null) { navigator.geolocation.clearWatch(F.gpsWatch); F.gpsWatch = null; }
+}
+function waitForGps(ms) {
+  return new Promise(res => {
+    if (F.gps || (F.gpsErr && F.gpsErr.code === 1) || !('geolocation' in navigator)) return res();
+    const timer = setTimeout(res, ms);
+    F.gpsWaiters.push(() => { clearTimeout(timer); res(); });
+  });
+}
+function oneShotGps() {
+  return new Promise((res, rej) => navigator.geolocation.getCurrentPosition(res, rej, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }));
+}
+
+function onFormInput(e) {
+  const el = e.target;
+  const fid = el.dataset && el.dataset.fid;
+  if (!F || !fid || el.tagName === 'BUTTON') return;
+  const f = F.t.fields.find(x => x.id === fid);
+  if (!f) return;
+  let v = el.value;
+  if (f.type === 'number') {
+    const clean = f.decimals ? v.replace(/[^0-9.]/g, '').replace(/(\..*)\./g, '$1') : v.replace(/[^0-9]/g, '');
+    if (clean !== v) { el.value = clean; v = clean; }
+    el.closest('.qty').classList.toggle('has', v !== '');
+  }
+  F.values[fid] = v;
+  F.dirty = true;
+  const box = el.closest('.bad');
+  if (box && v !== '') box.classList.remove('bad');
+  saveDraft();
+}
+
+async function saveEntry() {
+  if (!F || F.saving) return;
+  const t = F.t, vals = F.values;
+  for (const f of t.fields) {
+    if (f.type === 'text') { let v = String(vals[f.id] || '').trim(); if (f.caps) v = v.toUpperCase(); vals[f.id] = v; const el = $('#in_' + CSS.escape(f.id)); if (el) el.value = v; }
+    if (f.type === 'longtext') vals[f.id] = String(vals[f.id] || '').trim();
+    if (f.type === 'number') {
+      const s = String(vals[f.id] ?? '').trim();
+      if (s === '' || isNaN(Number(s))) delete vals[f.id]; else vals[f.id] = Number(s);
+    }
+    if (f.type === 'scan') vals[f.id] = asArr(vals[f.id]);
+    if (f.type === 'photo') vals[f.id] = photoList(vals[f.id]);
+  }
+  const missing = t.fields.filter(f => (f.required || f.type === 'photo') && !(TYPES[f.type] || {}).auto && f.type !== 'section' && isEmpty(f, vals[f.id]));
+  $$('#panel .bad').forEach(el => el.classList.remove('bad'));
+  if (missing.length) {
+    missing.forEach(f => { const el = $(`#panel [data-f="${CSS.escape(f.id)}"]`); if (el) el.classList.add('bad'); });
+    const first = $(`#panel [data-f="${CSS.escape(missing[0].id)}"]`);
+    if (first) { first.scrollIntoView({ block: 'center', behavior: 'smooth' }); const inp = first.querySelector('input,select,textarea'); if (inp) setTimeout(() => inp.focus(), 250); }
+    const m0 = missing[0];
+    toast(m0.type === 'photo' ? `Take at least ${plural(photoMin(m0), 'photo')} for ${m0.label}` : `Please fill in ${m0.label}`);
+    return;
+  }
+  F.saving = true;
+  const saveBtns = $$('#panel [data-act="form-save"]');
+  if (F.isNew) {
+    if (t.fields.some(f => f.type === 'gps')) {
+      if (!F.gps) { saveBtns.forEach(b => { b.dataset.label = b.textContent; b.textContent = 'Getting location…'; }); await waitForGps(5000); }
+      for (const f of t.fields) if (f.type === 'gps') vals[f.id] = F.gps ? fmtGps(F.gps) : '';
+    }
+    for (const f of t.fields) if (f.type === 'datetime' && !(F.dtEdited && vals[f.id])) vals[f.id] = Date.now();
+  }
+  const auto = t.fields.find(f => f.type === 'autoid');
+  const now = Date.now();
+  let e, oldVals = null;
+  if (F.isNew) {
+    e = { id: uid('e_'), accountId: myAcc(), templateId: t.id, code: auto ? vals[auto.id] : '', values: vals, createdAt: now, updatedAt: now, day: dayKey(now), by: S.uid, adminExportedAt: null, selfExportedAt: null, adminExportId: null, selfExportId: null, reExport: false };
+  } else {
+    const old = S.entries.find(x => x.id === F.id) || F.entry;
+    oldVals = old.values;
+    e = Object.assign({}, old, { values: vals, updatedAt: now });
+    if (F.dirty && (old.adminExportedAt || old.selfExportedAt)) Object.assign(e, { adminExportedAt: null, selfExportedAt: null, adminExportId: null, selfExportId: null, reExport: true });
+  }
+  delete e.pending;
+  commit(photoOps(e, t, oldVals, F.entry).concat([{ op: 'set', path: visitPath(e), data: visitDoc(e) }], serialOps(e, t, oldVals)), 'Could not save the visit').catch(() => {});
+  e.pending = true;
+  const i = S.entries.findIndex(x => x.id === e.id);
+  if (i >= 0) S.entries[i] = e; else S.entries.push(e);
+  const last = Object.assign({}, S.meta.lastChoice || {});
+  t.fields.forEach(f => { if (f.type === 'dropdown' && f.remember && vals[f.id]) last[f.id] = vals[f.id]; });
+  setMeta('lastChoice', last);
+  if (F.isNew) clearDraft();
+  const gpsMissing = F.isNew && t.fields.some(f => f.type === 'gps') && !F.gps;
+  const title = entryTitle(t, e);
+  endForm();
+  if (S.view === 'visits') VIEWS.visits();
+  toast(gpsMissing ? `Saved ${title} · no GPS location` : `Saved ${title}`);
+}
+function visitDoc(e) {
+  const d = {};
+  ['accountId', 'templateId', 'code', 'values', 'createdAt', 'updatedAt', 'day', 'by', 'adminExportedAt', 'selfExportedAt', 'adminExportId', 'selfExportId', 'reExport'].forEach(k => { d[k] = e[k] === undefined ? null : e[k]; });
+  d.photosOut = Array.isArray(e.photosOut) ? e.photosOut : []; // photos the admin has exported (kept until the 90-day clean-up)
+  if (!d.day) d.day = dayKey(d.createdAt || Date.now());
+  return d;
+}
+function rangesOf(t, vals) {
+  const out = new Set();
+  (t ? t.fields : []).forEach(f => { if (f.type === 'scan') asArr(vals && vals[f.id]).forEach(r => { if (parseRange(r)) out.add(r); }); });
+  return out;
+}
+// Keeps the team-wide list of scanned serial ranges in step with a visit.
+function serialOps(e, t, oldVals) {
+  const before = rangesOf(t, oldVals), after = rangesOf(t, e.values), ops = [];
+  before.forEach(r => { if (!after.has(r)) ops.push({ op: 'delete', path: `serials/${e.id}_${r}` }); });
+  after.forEach(r => {
+    if (before.has(r)) return;
+    const p = parseRange(r);
+    ops.push({ op: 'set', path: `serials/${e.id}_${r}`, data: { s: pad20(p.a), e: pad20(p.b), r, v: e.id, a: e.accountId, d: e.day || dayKey(e.createdAt || Date.now()) } });
+  });
+  return ops;
+}
+
+function endForm() {
+  if (F) { stopGps(); clearInterval(F.clock); }
+  F = null;
+  closePanel();
+}
+
+async function leaveForm() {
+  if (!F) return closePanel();
+  if (!F.dirty) { if (F.isNew) clearDraft(); return endForm(); }
+  if (F.isNew) {
+    const r = await modal({ title: 'Leave this visit?', html: '<p>You can keep it as a draft and finish it later.</p>', buttons: [{ id: 'discard', label: 'Discard', danger: true }, { id: 'keep', label: 'Keep draft' }, { id: 'stay', label: 'Keep editing', primary: true }] });
+    if (r.id === 'discard') { clearDraft(); endForm(); }
+    else if (r.id === 'keep') { saveDraft(true); endForm(); if (S.view === 'visits') VIEWS.visits(); }
+  } else {
+    if (await confirmBox('Discard changes?', 'Your changes to this visit will be lost.', 'Discard', true)) endForm();
+  }
+}
+
+async function deleteEntry() {
+  if (!F || F.isNew) return;
+  const e = S.entries.find(x => x.id === F.id);
+  if (!e) return endForm();
+  if (!isAdmin() && e.adminExportedAt) { toast('Your admin has already collected this visit, so it can’t be deleted'); return; }
+  const other = isAdmin() && e.accountId !== myAcc();
+  if (!(await confirmBox('Delete this visit?', other ? `This deletes ${accName(e.accountId)}'s visit for everyone. This cannot be undone.` : 'It is removed for everyone on this account. This cannot be undone.', 'Delete', true))) return;
+  const tt = tpl(e.templateId);
+  commit(photoOps(Object.assign({}, e, { values: {} }), tt, e.values, e).concat([{ op: 'delete', path: visitPath(e) }], serialOps(Object.assign({}, e, { values: {} }), tt, e.values)), 'Could not delete the visit').catch(() => {});
+  S.entries = S.entries.filter(x => x.id !== e.id);
+  Object.keys(VQ).forEach(k => { VQ[k] = VQ[k].filter(x => x.id !== e.id); });
+  endForm();
+  show(S.view);
+  toast('Visit deleted');
+}
+
+async function editDateTime(fid) {
+  const cur = F.values[fid] && (F.dtEdited || !F.isNew) ? F.values[fid] : Date.now();
+  const r = await modal({
+    title: 'Date and time',
+    html: `<label class="fld"><span class="lab">When was this visit?</span><input type="datetime-local" step="1" id="dtIn" value="${localISO(cur)}"></label>${F.isNew ? '<p class="muted small">Leave it on automatic to stamp the time when you tap Save.</p>' : ''}`,
+    buttons: [F.isNew ? { id: 'auto', label: 'Automatic' } : { id: 'cancel', label: 'Cancel' }, { id: 'ok', label: 'Set time', primary: true }]
+  });
+  if (r.id === 'ok') {
+    const v = $('#dtIn', r.el).value;
+    const ms = v ? new Date(v).getTime() : NaN;
+    if (!isNaN(ms)) { F.values[fid] = ms; F.dtEdited = true; F.dirty = true; saveDraft(); }
+  } else if (r.id === 'auto') {
+    F.dtEdited = false; delete F.values[fid]; saveDraft();
+  }
+  updateDtChip();
+}
+
+async function gpsChipTap() {
+  if (F.isNew) {
+    if (F.gpsErr && F.gpsErr.code === 1) {
+      await modal({ title: 'Location is blocked', html: '<p>On iPhone: Settings › Privacy & Security › Location Services › Safari Websites › “While Using”. On Android: tap the lock icon by the address, or Settings › Apps › Chrome › Permissions › Location.</p><p>Then close and reopen Shelfie.</p>' });
+      return;
+    }
+    F.gps = null;
+    startGps();
+    return;
+  }
+  const f = F.t.fields.find(x => x.type === 'gps');
+  if (!f) return;
+  if (!(await confirmBox('Update location?', 'Replace the saved location with where you are now?', 'Use my location'))) return;
+  const c = $('#gpsChip');
+  c.textContent = 'Finding location…'; c.className = 'chip wait';
+  try {
+    const p = await oneShotGps();
+    F.values[f.id] = fmtGps(p); F.dirty = true;
+  } catch (e) { toast('Could not get your location'); }
+  updateGpsChip();
+}
+
+/* ---------------- scanning ---------------- */
+const SC = { stream: null, track: null, det: null, running: false, paused: false, fid: null, field: null, added: [], lastSeen: new Map(), pending: new Map(), timer: null, zoom: 1, torch: false };
+let audioCtx = null;
+function unlockAudio() {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+  } catch (e) { audioCtx = null; }
+}
+function beep(ok) {
+  const s = settings();
+  if (s.vibrate && navigator.vibrate) { try { navigator.vibrate(ok ? 60 : [40, 60, 40]); } catch (e) { /* ignore */ } }
+  if (!s.sound || !audioCtx) return;
+  try {
+    const t0 = audioCtx.currentTime, o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = 'square'; o.frequency.value = ok ? 1800 : 420;
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(0.18, t0 + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + (ok ? 0.12 : 0.28));
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(t0); o.stop(t0 + 0.3);
+  } catch (e) { /* ignore */ }
+}
+
+/* Barcode readers, tried in this order:
+   1. the phone's own reader (Android Chrome has one),
+   2. the fast WebAssembly reader bundled with the app (with an online copy on jsDelivr as backup),
+   3. plain-JavaScript backup readers bundled with the app (Quagga2 for barcodes, ZXing-js for QR codes),
+      for phones where WebAssembly is blocked (e.g. iPhone Lockdown Mode). */
+const CDN = {
+  bd: 'https://cdn.jsdelivr.net/npm/barcode-detector@3.2.6/dist/iife/ponyfill.js',
+  wasm: 'https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.9/dist/reader/zxing_reader.wasm',
+  zjs: 'https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js',
+  quagga: 'https://cdn.jsdelivr.net/npm/@ericblade/quagga2@1.14.1/dist/quagga.min.js'
+};
+const ENGINE = { name: '', problems: [] };
+const shortErr = e => String((e && (e.message || e)) || 'error').replace(/\s+/g, ' ').slice(0, 120);
+async function fileStatus(path) {
+  if (location.protocol === 'file:') return 'opened from a file';
+  try { const r = await fetch(path, { method: 'HEAD', cache: 'no-store' }); return r.ok ? 'ok' : `missing (HTTP ${r.status})`; } catch (e) { return 'no connection'; }
+}
+function loadScript(src, globalName) {
+  return new Promise((res, rej) => {
+    if (window[globalName]) return res(window[globalName]);
+    const s = document.createElement('script');
+    s.src = src;
+    s.onload = () => (window[globalName] ? res(window[globalName]) : rej(new Error('did not start')));
+    s.onerror = () => { s.remove(); rej(new Error('could not be downloaded')); };
+    document.head.appendChild(s);
+  });
+}
+async function loadLocalOrOnline(local, online, globalName) {
+  try { return await loadScript(local, globalName); } catch (e) {
+    const st = await fileStatus(local);
+    ENGINE.problems.push(`${local}: ${st === 'ok' ? e.message : st}`);
+  }
+  try { return await loadScript(online, globalName); } catch (e) {
+    ENGINE.problems.push(`online copy of ${local.split('/').pop()}: ${e.message}`);
+    return null;
+  }
+}
+function blankCanvas() {
+  const c = document.createElement('canvas');
+  c.width = 64; c.height = 32;
+  const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, 64, 32);
+  return c;
+}
+async function tryWasmEngine() {
+  if (typeof WebAssembly !== 'object') { ENGINE.problems.push('WebAssembly is switched off on this phone (Lockdown Mode or a security setting)'); return null; }
+  const api = await loadLocalOrOnline('barcode-detector.js', CDN.bd, 'BarcodeDetectionAPI');
+  if (!api) return null;
+  const local = new URL('zxing_reader.wasm', location.href).href;
+  for (const [url, label] of [[local, 'zxing_reader.wasm'], [CDN.wasm, 'online copy of zxing_reader.wasm']]) {
+    try {
+      if (api.purgeZXingModule) api.purgeZXingModule();
+      await api.prepareZXingModule({ overrides: { locateFile: (path, prefix) => (path.endsWith('.wasm') ? url : prefix + path) }, fireImmediately: true });
+      await new api.BarcodeDetector({ formats: ['code_128'] }).detect(blankCanvas());
+      ENGINE.name = url === local ? 'Fast scanner (WebAssembly)' : 'Fast scanner (online copy)';
+      return api;
+    } catch (e) {
+      const st = url === local ? await fileStatus('zxing_reader.wasm') : 'ok';
+      ENGINE.problems.push(`${label}: ${st === 'ok' ? shortErr(e) : st}`);
+    }
+  }
+  return null;
+}
+async function tryJsEngine() {
+  const Q = await loadLocalOrOnline('quagga.min.js', CDN.quagga, 'Quagga');
+  const Z = await loadLocalOrOnline('zxing-js.min.js', CDN.zjs, 'ZXing');
+  if (!Q && !Z) return null;
+  ENGINE.name = 'Backup scanner (JavaScript)';
+  return { Q, Z };
+}
+let enginePromise = null;
+function loadEngine() {
+  if (!enginePromise) {
+    enginePromise = (async () => {
+      ENGINE.problems = [];
+      if (!window.OMNI_FORCE_JS) {
+        const api = await tryWasmEngine();
+        if (api) return { kind: 'wasm', api };
+      }
+      const js = await tryJsEngine();
+      if (js) return Object.assign({ kind: 'js' }, js);
+      throw new Error('no scanner engine');
+    })();
+    enginePromise.catch(() => { enginePromise = null; });
+  }
+  return enginePromise;
+}
+const jsCanvas = document.createElement('canvas');
+// Quagga2 first (best on slightly blurry 1D barcodes), then ZXing-js (QR and other 2D codes).
+// Reads from these backups are only accepted after two identical reads (see handleResults).
+function backupDetector(Q, Z, key) {
+  const zx = Z ? jsDetector(Z, key) : null;
+  const readers = key === 'serial' ? ['code_128_reader'] : ['code_128_reader', 'ean_reader', 'ean_8_reader', 'upc_reader', 'upc_e_reader', 'code_39_reader', 'code_93_reader', 'codabar_reader', 'i2of5_reader'];
+  const configs = [{ size: 800, locate: false, half: false }, { size: 600, locate: true, half: false }, { size: 800, locate: false, half: true }];
+  let turn = 0;
+  return {
+    async detect(canvas) {
+      if (Q) {
+        const cfg = configs[turn++ % configs.length];
+        const src = canvas.toDataURL('image/jpeg', 0.92);
+        const r = await new Promise(res => {
+          try { Q.decodeSingle({ src, numOfWorkers: 0, locate: cfg.locate, inputStream: { size: cfg.size }, locator: { patchSize: 'medium', halfSample: cfg.half }, decoder: { readers } }, res); } catch (e) { res(null); }
+        });
+        if (r && r.codeResult && r.codeResult.code) return [{ rawValue: r.codeResult.code, format: r.codeResult.format === 'i2of5' ? 'itf' : r.codeResult.format, confirm: true }];
+      }
+      if (zx) { const z = await zx.detect(canvas); return z.map(x => Object.assign(x, { confirm: true })); }
+      return [];
+    }
+  };
+}
+function jsDetector(Z, key) {
+  const F = Z.BarcodeFormat;
+  const formats = key === 'serial' ? [F.CODE_128] : [F.CODE_128, F.CODE_39, F.CODE_93, F.CODABAR, F.EAN_13, F.EAN_8, F.ITF, F.UPC_A, F.UPC_E, F.QR_CODE, F.DATA_MATRIX, F.PDF_417, F.AZTEC];
+  const hints = new Map();
+  hints.set(Z.DecodeHintType.POSSIBLE_FORMATS, formats);
+  hints.set(Z.DecodeHintType.TRY_HARDER, true);
+  const reader = new Z.MultiFormatReader();
+  reader.setHints(hints);
+  return {
+    detect(canvas) {
+      let c = canvas;
+      if (canvas.width > 1100) { // keep it quick on older phones
+        const k = 1100 / canvas.width;
+        jsCanvas.width = 1100; jsCanvas.height = Math.max(1, Math.round(canvas.height * k));
+        jsCanvas.getContext('2d').drawImage(canvas, 0, 0, jsCanvas.width, jsCanvas.height);
+        c = jsCanvas;
+      }
+      try {
+        const r = reader.decodeWithState(new Z.BinaryBitmap(new Z.HybridBinarizer(new Z.HTMLCanvasElementLuminanceSource(c))));
+        return Promise.resolve([{ rawValue: r.getText(), format: String(F[r.getBarcodeFormat()] || '').toLowerCase() }]);
+      } catch (e) {
+        return Promise.resolve([]);
+      }
+    }
+  };
+}
+const detCache = {};
+async function getDetector(rule) {
+  const key = rule === 'serial' ? 'serial' : 'any';
+  if (detCache[key]) return detCache[key];
+  const Native = window.BarcodeDetector;
+  if (Native && !window.OMNI_FORCE_ZXING && !window.OMNI_FORCE_JS) {
+    try {
+      const fm = await Native.getSupportedFormats();
+      if (key === 'serial' ? fm.includes('code_128') : fm.length) { ENGINE.name = 'Built-in scanner'; return (detCache[key] = new Native({ formats: key === 'serial' ? ['code_128'] : fm })); }
+    } catch (e) { /* fall back */ }
+  }
+  const eng = await loadEngine();
+  if (eng.kind === 'js') return (detCache[key] = backupDetector(eng.Q, eng.Z, key));
+  const formats = key === 'serial' ? ['code_128'] : await eng.api.BarcodeDetector.getSupportedFormats();
+  return (detCache[key] = new eng.api.BarcodeDetector({ formats }));
+}
+function scannerProblem() {
+  const p = ENGINE.problems;
+  if (location.protocol === 'file:') return 'Open Shelfie from its https:// GitHub link, not from the file. Tap “Type it” for now.';
+  const missing = p.filter(x => /missing \(HTTP/.test(x)).map(x => x.split(':')[0]);
+  if (missing.length) return `Files missing on the website: ${missing.join(', ')}. Upload all the Shelfie files to GitHub again. Tap “Type it” for now.`;
+  if (p.some(x => /no connection/.test(x))) return 'The scanner needs the internet once to download. Connect, then tap Scan again. Tap “Type it” for now.';
+  return `The scanner could not start (${p.slice(-2).join('; ') || 'unknown reason'}). Tap “Type it” for now.`;
+}
+
+function acceptValue(f, raw, format) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  if (f.rule === 'serial') {
+    if (format && format !== 'code_128') return null;
+    const m = s.match(/^(\d{6,20})\s*-\s*(\d{6,20})$/);
+    if (!m || m[1].length !== m[2].length) return null;
+    return `${m[1]}-${m[2]}`;
+  }
+  return s;
+}
+
+function findClash(v, fid) {
+  const r = parseRange(v);
+  const hit = (other) => {
+    if (other === v) return 'same';
+    const o = r && parseRange(other);
+    return r && o && r.a <= o.b && o.a <= r.b ? 'overlap' : null;
+  };
+  for (const f of F.t.fields) {
+    if (f.type !== 'scan' || f.id === fid) continue;
+    for (const x of asArr(F.values[f.id])) { const h = hit(x); if (h) return { kind: h, value: x, where: `this visit, ${f.label}` }; }
+  }
+  for (const e of S.entries) {
+    if (e.id === F.id) continue;
+    const t = tpl(e.templateId);
+    if (!t) continue;
+    for (const f of t.fields) {
+      if (f.type !== 'scan') continue;
+      for (const x of asArr(e.values[f.id])) {
+        const h = hit(x);
+        if (h) {
+          const dtf = t.fields.find(q => q.type === 'datetime');
+          const when = (dtf && e.values[dtf.id]) || e.createdAt;
+          return { kind: h, value: x, where: `${isAdmin() && e.accountId !== myAcc() ? accName(e.accountId) + ': ' : ''}${entryTitle(t, e)}, ${f.label}, ${fmtDT(when)}` };
+        }
+      }
+    }
+  }
+  return null;
+}
+// Asks the shared database whether anyone on the team scanned an overlapping range.
+async function remoteClash(v) {
+  const r = parseRange(v);
+  if (!r || !S.me) return null;
+  try {
+    const rows = await withTimeout(Cloud.query('serials', [['s', '<=', pad20(r.b)]], [['s', 'desc']], 12), 3500);
+    for (const x of rows) {
+      const d = x.data;
+      if (F && d.v === F.id) continue;
+      if (BigInt(d.s) <= r.b && r.a <= BigInt(d.e)) {
+        const when = d.d ? fmtDate(new Date(d.d + 'T12:00:00').getTime()) : 'earlier';
+        const where = isAdmin() ? `${accName(d.a)}'s visit on ${when}` : (d.a === myAcc() ? `one of your visits on ${when}` : `another account's visit on ${when}`);
+        return { kind: d.r === v ? 'same' : 'overlap', value: d.r, where };
+      }
+    }
+  } catch (e) { /* offline or slow: the check on this phone still ran */ }
+  return null;
+}
+
+function setScMsg(text, cls) { const m = $('#scMsg'); m.textContent = text; m.className = cls || ''; }
+function renderScList() {
+  $('#scList').innerHTML = SC.added.slice().reverse().map(v => { const n = rangeCount(v); return `<li><span>${esc(v)}</span>${n && SC.field.rule === 'serial' ? `<small>${n} cards</small>` : ''}</li>`; }).join('');
+  $('#scDone').textContent = SC.added.length ? `Done · ${SC.added.length} added` : 'Done';
+}
+
+async function openScanner(fid) {
+  unlockAudio();
+  $('#toast').classList.remove('on');
+  const f = F.t.fields.find(x => x.id === fid);
+  Object.assign(SC, { fid, field: f, added: [], paused: false, running: false, zoom: 1, torch: false });
+  SC.lastSeen.clear();
+  SC.pending.clear();
+  $('#scField').textContent = f.label;
+  $('#scHint').textContent = f.rule === 'serial' ? 'Fit the SERIAL RANGE barcode in the box' : 'Fit the barcode in the box';
+  $('#scTorch').hidden = true; $('#scZoom').hidden = true;
+  $('#scTorch').classList.remove('on'); $('#scZoom').textContent = '2×';
+  renderScList();
+  setScMsg('Starting camera…');
+  $('#scanner').hidden = false;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    setScMsg(window.isSecureContext ? 'This browser cannot use the camera. Tap “Type it”.' : 'The camera only works from the https:// address. Tap “Type it”.', 'bad');
+    return;
+  }
+  const detP = getDetector(f.rule);
+  detP.catch(() => {});
+  try {
+    await startCamera();
+  } catch (e) {
+    const n = e && e.name;
+    setScMsg(n === 'NotAllowedError' ? 'Camera is blocked for Shelfie. Allow the camera in your phone settings, or tap “Type it”.' : n === 'NotFoundError' ? 'No camera found. Tap “Type it”.' : 'Could not start the camera. Tap “Type it”.', 'bad');
+    return;
+  }
+  try {
+    SC.det = await detP;
+  } catch (e) {
+    setScMsg(scannerProblem(), 'bad');
+    return;
+  }
+  if ($('#scanner').hidden) return;
+  setScMsg(f.rule === 'serial' ? 'Only the SERIAL RANGE barcode is read' : 'Looking for a barcode…');
+  SC.running = true;
+  scanLoop();
+}
+
+async function startCamera() {
+  stopCamera();
+  const v = $('#scVideo');
+  const video = window.OMNI_CAMERA || { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } };
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video });
+  if ($('#scanner').hidden) { stream.getTracks().forEach(t => t.stop()); return; }
+  SC.stream = stream;
+  resetVideoFit();
+  v.srcObject = stream;
+  v.muted = true;
+  await v.play().catch(() => {});
+  fitVideo();
+  const track = stream.getVideoTracks()[0];
+  SC.track = track;
+  const caps = track && track.getCapabilities ? track.getCapabilities() : {};
+  if (caps.focusMode && caps.focusMode.includes('continuous')) track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+  $('#scTorch').hidden = !caps.torch;
+  $('#scZoom').hidden = !(caps.zoom && caps.zoom.max >= 2);
+}
+function stopCamera() {
+  if (SC.stream) { SC.stream.getTracks().forEach(t => t.stop()); SC.stream = null; SC.track = null; }
+  const v = $('#scVideo');
+  if (v) v.srcObject = null;
+}
+function closeScanner() {
+  SC.running = false;
+  clearTimeout(SC.timer);
+  stopCamera();
+  $('#scanner').hidden = true;
+  if (F && SC.fid) renderScanField(SC.fid);
+}
+
+const scCanvas = document.createElement('canvas');
+const scCtx = scCanvas.getContext('2d', { willReadFrequently: true });
+/* iPhone Safari sometimes keeps drawing the camera picture small when the camera's size changes
+   after it starts. So the app sizes the picture itself to cover the screen, and re-checks every frame. */
+function fitVideo() {
+  const v = $('#scVideo'), box = $('#scanner');
+  const vw = v.videoWidth, vh = v.videoHeight, W = box.clientWidth, H = box.clientHeight;
+  if (!vw || !vh || !W || !H) return;
+  const key = `${vw}x${vh}@${W}x${H}`;
+  if (SC.fitKey === key) return;
+  SC.fitKey = key;
+  const s = Math.max(W / vw, H / vh);
+  const w = Math.ceil(vw * s), h = Math.ceil(vh * s);
+  v.style.width = w + 'px';
+  v.style.height = h + 'px';
+  v.style.left = Math.floor((W - w) / 2) + 'px';
+  v.style.top = Math.floor((H - h) / 2) + 'px';
+  v.style.objectFit = 'fill';
+}
+function resetVideoFit() {
+  const v = $('#scVideo');
+  SC.fitKey = '';
+  ['width', 'height', 'left', 'top', 'objectFit'].forEach(k => { v.style[k] = ''; });
+}
+
+function cropFrame(v, wide) {
+  const er = v.getBoundingClientRect(), gr = $('#scGuide').getBoundingClientRect();
+  const vw = v.videoWidth, vh = v.videoHeight;
+  const sc = Math.max(er.width / vw, er.height / vh);
+  const ox = er.left + (er.width - vw * sc) / 2, oy = er.top + (er.height - vh * sc) / 2;
+  let sx = (gr.left - ox) / sc, sy = (gr.top - oy) / sc, sw = gr.width / sc, sh = gr.height / sc;
+  if (wide) { // every few frames, also look at a wider band in case the label sits a little outside the box
+    const cy = sy + sh / 2;
+    sx = 0; sw = vw; sh = Math.min(vh, Math.max(sh * 2.2, vh * 0.3)); sy = Math.max(0, Math.min(vh - sh, cy - sh / 2));
+  }
+  const px = wide ? 0 : sw * 0.05, py = wide ? 0 : sh * 0.3;
+  sx = Math.max(0, sx - px); sy = Math.max(0, sy - py);
+  sw = Math.min(vw - sx, sw + 2 * px); sh = Math.min(vh - sy, sh + 2 * py);
+  const k = Math.min(1, 1600 / sw);
+  scCanvas.width = Math.max(1, Math.round(sw * k)); scCanvas.height = Math.max(1, Math.round(sh * k));
+  scCtx.drawImage(v, sx, sy, sw, sh, 0, 0, scCanvas.width, scCanvas.height);
+  return scCanvas;
+}
+
+async function scanLoop() {
+  if (!SC.running) return;
+  const v = $('#scVideo');
+  fitVideo();
+  if (!SC.paused && v.readyState >= 2 && v.videoWidth) {
+    try {
+      SC.frame = (SC.frame || 0) + 1;
+      const res = await SC.det.detect(cropFrame(v, SC.frame % 4 === 0));
+      if (SC.running && !SC.paused) handleResults(res || []);
+    } catch (e) { /* frame not ready */ }
+  }
+  if (SC.running) SC.timer = setTimeout(scanLoop, 90);
+}
+
+function handleResults(res) {
+  for (const r of res) {
+    const v = acceptValue(SC.field, r.rawValue, r.format);
+    if (!v) continue;
+    const now = performance.now();
+    if (r.confirm) { // backup readers: need the same value twice before trusting it
+      const t = SC.pending.get(v);
+      SC.pending.set(v, now);
+      if (t === undefined || now - t > 4000) continue;
+    }
+    const seen = SC.lastSeen.get(v);
+    SC.lastSeen.set(v, now);
+    if (seen !== undefined && now - seen < 2500) return; // same code still in view
+    tryAdd(v);
+    return;
+  }
+}
+
+async function tryAdd(v, fromTyping) {
+  const f = SC.field || F.t.fields.find(x => x.id === SC.fid);
+  const list = asArr(F.values[f.id]);
+  if (list.includes(v)) {
+    if (fromTyping) toast('That range is already in this visit');
+    else { setScMsg('Already added', ''); beep(false); }
+    return;
+  }
+  SC.paused = true;
+  let clash = findClash(v, f.id);
+  if (!clash) {
+    if (!$('#scanner').hidden) setScMsg('Checking with the team…');
+    clash = await remoteClash(v);
+  }
+  if (clash) {
+    beep(false);
+    const r = await modal({
+      title: clash.kind === 'same' ? 'Already scanned' : 'Range overlaps',
+      html: `<p class="mono"><b>${esc(v)}</b></p><p>${clash.kind === 'same' ? 'This range was already scanned' : `This overlaps ${esc(clash.value)}, scanned`} in ${esc(clash.where)}.</p>`,
+      buttons: [{ id: 'skip', label: 'Skip it', primary: true }, { id: 'add', label: 'Add anyway' }]
+    });
+    SC.paused = false;
+    if (r.id !== 'add') { setScMsg('Skipped'); return; }
+  }
+  SC.paused = false;
+  if (asArr(F.values[f.id]).includes(v)) return;
+  addScan(f, v);
+}
+
+function addScan(f, v) {
+  let list = asArr(F.values[f.id]).slice();
+  if (f.multi === false) list = [v]; else list.push(v);
+  F.values[f.id] = list;
+  F.dirty = true;
+  saveDraft();
+  SC.added.push(v);
+  beep(true);
+  const g = $('#scGuide');
+  g.classList.add('hit');
+  setTimeout(() => g.classList.remove('hit'), 450);
+  const n = rangeCount(v);
+  setScMsg(`Added ${v}${n && f.rule === 'serial' ? ` · ${n} cards` : ''}`, 'ok');
+  if (!$('#scanner').hidden) renderScList();
+  renderScanField(f.id);
+  if (f.multi === false && !$('#scanner').hidden) setTimeout(closeScanner, 500);
+}
+
+async function typeScan(fid) {
+  const f = F.t.fields.find(x => x.id === fid);
+  const serial = f.rule === 'serial';
+  const r = await modal({
+    title: `Type ${f.label}`,
+    html: `<label class="fld"><span class="lab">${serial ? 'Serial range: the number under the barcode' : 'Barcode value'}</span><input id="tsIn" type="text" ${serial ? 'inputmode="numeric" pattern="[0-9]*" placeholder="20736299522-20736300021"' : ''} autocomplete="off" autocorrect="off" spellcheck="false"></label><p class="muted small" id="tsPrev">${serial ? 'Type the digits; the dash is added for you.' : ''}</p><p class="err" id="tsErr"></p>`,
+    buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label: 'Add', primary: true }],
+    onOpen: d => {
+      const inp = $('#tsIn', d);
+      inp.focus();
+      if (serial) inp.addEventListener('input', () => {
+        const digits = inp.value.replace(/[^0-9]/g, '');
+        const half = digits.length >= 12 && digits.length % 2 === 0 ? digits.length / 2 : (digits.length > 11 ? 11 : 0);
+        const shown = half ? `${digits.slice(0, half)}-${digits.slice(half)}` : digits;
+        if (inp.value !== shown) inp.value = shown;
+        const n = rangeCount(shown);
+        $('#tsPrev', d).textContent = n && acceptValue(f, shown) ? `${n} cards` : 'Type the digits; the dash is added for you.';
+      });
+    },
+    validate: (id, d) => {
+      if (id !== 'ok') return true;
+      const v = acceptValue(f, $('#tsIn', d).value);
+      if (!v) { $('#tsErr', d).textContent = serial ? 'That doesn’t look like a serial range (two numbers of the same length).' : 'Type a value first.'; return false; }
+      return true;
+    }
+  });
+  if (r.id !== 'ok') return;
+  const v = acceptValue(f, $('#tsIn', r.el).value);
+  if (!$('#scanner').hidden) { tryAdd(v, true); return; }
+  SC.field = f; SC.fid = f.id; SC.added = [];
+  tryAdd(v, true);
+}
+
+/* ---------------- export ---------------- */
+function cellFor(f, v) {
+  switch (f.type) {
+    case 'number': {
+      const blank = v === undefined || v === null || v === '' || isNaN(Number(v));
+      if (blank) return f.blankZero === false ? null : { n: 0 }; // blank quantities export as 0
+      return { n: Number(v) };
+    }
+    case 'datetime': return v ? { d: Number(v) } : null;
+    case 'scan': { const a = asArr(v); return a.length ? { s: a.join('\n') } : null; }
+    case 'text': {
+      const s = String(v ?? '').trim();
+      if (!s) return null;
+      return /^(0|[1-9]\d{0,14})$/.test(s) ? { n: Number(s) } : { s };
+    }
+    default: { const s = asArr(v).join('\n').trim(); return s ? { s } : null; }
+  }
+}
+function makeFile(t, entries, fileName) {
+  const cols = exportCols(t);
+  const rows = entries.slice().sort((a, b) => a.createdAt - b.createdAt).map(e => cols.map(f => cellFor(f, e.values[f.id])));
+  const sheetName = XLSXLite.safeSheetName(t.sheetName || t.name);
+  const bytes = XLSXLite.build({ sheetName, headers: cols.map(f => f.label), rows });
+  const name = fileName || `${sheetName.replace(/[^A-Za-z0-9_-]+/g, '_')}_${fileStamp()}.xlsx`;
+  return new File([bytes], name, { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+}
+const safeName = s => String(s || '').replace(/[^A-Za-z0-9 _.-]+/g, '').trim().replace(/\s+/g, '_') || 'Helper';
+async function doAdminExport(groups, forceDownload) {
+  if (!groups.length) return;
+  const stamp = fileStamp(), used = new Set(), zips = [];
+  toast(`Collecting photos for ${plural(groups.length, 'file')}…`, { ms: 30000 });
+  for (const g of groups) {
+    let base = `Shelfie_${safeName(g.acc.name)}_${stamp}`, k = 2;
+    while (used.has(base)) base = `Shelfie_${safeName(g.acc.name)}_${stamp}_${k++}`;
+    used.add(base);
+    try {
+      const z = await withTimeout(buildZip(g.t, g.fresh, base + '.zip'), 120000);
+      Object.assign(g, { fileName: base + '.zip', photoIds: z.photoIds, photoCount: z.photoCount });
+      zips.push(z.file);
+    } catch (e) { toast('Could not collect the photos. Check the internet connection and try again.'); return; }
+  }
+  const visits = groups.reduce((s, g) => s + g.fresh.length, 0), photos = groups.reduce((s, g) => s + g.photoCount, 0);
+  let sharing = null;
+  const r = await modal({
+    title: 'Export ready',
+    html: `<p>${plural(zips.length, 'file')} · ${plural(visits, 'visit')} · ${plural(photos, 'photo')}</p><p class="muted small">Each ZIP holds visit-details.xlsx and a photos folder. After unzipping on a computer, the photo names in Excel open the photos.</p>`,
+    buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label: forceDownload ? 'Save files' : 'Share', primary: true }],
+    // share straight from the tap: phones only allow sharing right after a tap
+    validate: id => { if (id === 'ok') sharing = shareFiles(zips, forceDownload); return true; }
+  });
+  if (r.id !== 'ok' || !sharing) { toast('Export cancelled. Nothing was marked as exported.'); return; }
+  sharing.then(ok => {
+    if (!ok) { toast('Export cancelled. Nothing was marked as exported.'); return; }
+    markExported('admin', groups);
+  });
+}
+
+function markExported(by, groups) {
+  const at = Date.now(), ops = [];
+  let n = 0;
+  groups.forEach(g => {
+    const id = uid('x_');
+    const rec = { by, at, templateId: g.t.id, visitIds: g.fresh.map(e => e.id), count: g.fresh.length, fileName: g.fileName };
+    ops.push({ op: 'set', path: `accounts/${g.acc.id}/exports/${id}`, data: rec });
+    S.exports.push(Object.assign({ id, accountId: g.acc.id }, rec));
+    const outBy = {};
+    (g.photoIds || []).forEach(p => { (outBy[p.visit] = outBy[p.visit] || []).push(p.id); });
+    g.fresh.forEach(e => {
+      const patch = { adminExportedAt: at, adminExportId: id, reExport: false, photosOut: [...new Set(((e.photosOut) || []).concat(outBy[e.id] || []))] };
+      ops.push({ op: 'update', path: visitPath(e), data: patch });
+      const live = S.entries.find(x => x.id === e.id);
+      if (live) Object.assign(live, patch);
+      n++;
+    });
+    (g.photoIds || []).forEach(p => ops.push({ op: 'update', path: photoPath(p.acc, p.id), data: { adminExportedAt: at } }));
+  });
+  commit(ops, 'Exported, but could not mark the visits').catch(() => {});
+  if (S.view === 'export') VIEWS.export();
+  toast(`Exported ${plural(n, 'visit')}`);
+}
+
+async function reshare(xid) {
+  const x = S.exports.find(q => q.id === xid);
+  const t = x && tpl(x.templateId);
+  if (!x || !t) { toast('That template is no longer available'); return; }
+  toast('Rebuilding the file…', { ms: 30000 });
+  const have = new Map(S.entries.map(e => [e.id, e]));
+  const list = [];
+  for (const id of x.visitIds) {
+    if (have.has(id)) { list.push(have.get(id)); continue; }
+    try { const d = await Cloud.get(`accounts/${x.accountId}/visits/${id}`); if (d) list.push(Object.assign({ id, accountId: x.accountId }, d)); } catch (e) { /* skip */ }
+  }
+  if (!list.length) { toast('Those visits are no longer in the database'); return; }
+  let z;
+  try { z = await buildZip(t, list, x.fileName); } catch (e) { toast('Could not collect the photos. Check the internet connection.'); return; }
+  await modal({ title: 'File ready', html: `<p>${esc(x.fileName)} · ${plural(list.length, 'visit')} · ${plural(z.photoCount, 'photo')}</p><p class="muted small">Photos cleared after 90 days show as “(cleared)”.</p>`, buttons: [{ id: 'cancel', label: 'Close' }, { id: 'ok', label: 'Share', primary: true }],
+    validate: id => { if (id === 'ok') shareFiles([z.file]); return true; } });
+}
+
+/* ---------------- templates ---------------- */
+let TE = null;
+async function pickTemplate() {
+  const cur = tpl();
+  const r = await modal({
+    title: 'Choose template',
+    html: liveTemplates().map(t => `<button type="button" class="opt ${cur && t.id === cur.id ? 'sel' : ''}" data-m="t:${esc(t.id)}">${esc(t.name)}<span class="muted small" style="margin-left:auto">${plural(visibleEntries(t.id).length, 'visit')}</span></button>`).join(''),
+    buttons: isAdmin() ? [{ id: 'manage', label: 'Manage templates' }, { id: 'cancel', label: 'Close' }] : [{ id: 'cancel', label: 'Close' }]
+  });
+  if (r.id.startsWith('t:')) { await setMeta('activeTemplateId', r.id.slice(2)); S.search = ''; VIEWS.visits(); }
+  if (r.id === 'manage') show('templates');
+}
+
+async function newTemplate() {
+  const r = await modal({
+    title: 'New template',
+    html: `<label class="fld"><span class="lab">Template name</span><input id="ntName" type="text" placeholder="e.g. Rack audit" autocomplete="off"></label>
+      <label class="fld"><span class="lab">Start from</span><select id="ntFrom"><option value="">Blank (ID, location and time only)</option>${S.templates.map(t => `<option value="${esc(t.id)}">Copy of ${esc(t.name)}</option>`).join('')}</select></label><p class="err" id="ntErr"></p>`,
+    buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label: 'Create', primary: true }],
+    onOpen: d => $('#ntName', d).focus(),
+    validate: (id, d) => { if (id === 'ok' && !$('#ntName', d).value.trim()) { $('#ntErr', d).textContent = 'Give the template a name.'; return false; } return true; }
+  });
+  if (r.id !== 'ok') return;
+  const name = $('#ntName', r.el).value.trim();
+  const from = $('#ntFrom', r.el).value;
+  let t;
+  if (from) { t = clone(tpl(from)); t.id = uid('tpl_'); t.name = name; t.sheetName = XLSXLite.safeSheetName(name); t.createdAt = Date.now(); }
+  else t = blankTemplate(name);
+  openTemplateEditor(t, true);
+}
+
+function openTemplateEditor(t, isNew) {
+  TE = { t: clone(t), isNew: !!isNew, dirty: !!isNew };
+  renderTE();
+}
+function renderTE() {
+  const t = TE.t;
+  const rows = t.fields.map((f, i) => {
+    const bits = [(TYPES[f.type] || { name: f.type }).name];
+    if (f.required) bits.push('required');
+    if (f.type === 'dropdown') bits.push(plural((f.options || []).length, 'option') + (f.remember ? ', starts on last choice' : f.default ? `, starts on ${f.default}` : ''));
+    if (f.type === 'scan') bits.push(f.rule === 'serial' ? 'serial range only' : 'any barcode');
+    if (f.type === 'photo') bits.push(`${photoMin(f) === photoMax(f) ? photoMin(f) : photoMin(f) + '–' + photoMax(f)} per visit · last Excel columns`);
+    return `<div class="frow ${f.type === 'section' ? 'sect' : ''}"><button type="button" class="fmeta" data-act="te-field" data-i="${i}"><b>${esc(f.label)}</b><span>${esc(bits.join(' · '))}</span></button>
+      <button type="button" class="mv" data-act="te-up" data-i="${i}" aria-label="Move ${esc(f.label)} up" ${i === 0 ? 'disabled' : ''}>${svg('up')}</button>
+      <button type="button" class="mv" data-act="te-down" data-i="${i}" aria-label="Move ${esc(f.label)} down" ${i === t.fields.length - 1 ? 'disabled' : ''}>${svg('down')}</button></div>`;
+  }).join('');
+  const inUse = tpl() && tpl().id === t.id;
+  const html = `<div class="pbar"><button type="button" data-act="te-cancel">Cancel</button><h2>${TE.isNew ? 'New template' : 'Edit template'}</h2><button type="button" class="save" data-act="te-save">Save</button></div>
+    <div class="pbody"><div class="pin" id="teForm">
+      <label class="fld"><span class="lab">Template name</span><input id="teName" type="text" value="${esc(t.name)}" autocomplete="off"></label>
+      <label class="fld"><span class="lab">Excel sheet name</span><input id="teSheet" type="text" value="${esc(t.sheetName || '')}" maxlength="31" autocomplete="off" autocorrect="off" spellcheck="false"></label>
+      <h3 class="sec">Fields <span class="muted small" style="font-weight:600">· ${plural(exportCols(t).length, 'Excel column')}, in this order</span></h3>
+      ${rows}
+      <button type="button" class="btn pink wide" data-act="te-add" style="margin-top:14px">${svg('plus')} Add field</button>
+      <p class="muted small" style="margin-top:12px">Changes reach helpers' phones as soon as you save.</p>
+      <div class="row" style="margin-top:20px">
+        ${TE.isNew || inUse ? '' : '<button type="button" class="btn ghost" data-act="te-use">Use this template</button>'}
+        <button type="button" class="btn ghost" data-act="te-dup">Duplicate</button>
+        <button type="button" class="btn ghost" data-act="te-share">Share template file</button>
+      </div>
+      ${TE.isNew ? '' : '<div class="delrow"><button type="button" class="btn danger wide" data-act="te-delete">Remove template</button></div>'}
+    </div></div>`;
+  const body = $('#panel .pbody');
+  const keep = panelOpen && body ? body.scrollTop : 0;
+  openPanel(html, () => leaveTE());
+  const nb = $('#panel .pbody');
+  if (nb) nb.scrollTop = keep;
+}
+
+function onTEInput(e) {
+  if (!TE) return;
+  if (e.target.id === 'teName') { TE.t.name = e.target.value; TE.dirty = true; }
+  if (e.target.id === 'teSheet') { TE.t.sheetName = e.target.value; TE.dirty = true; }
+}
+function moveField(i, d) {
+  const a = TE.t.fields, j = i + d;
+  if (j < 0 || j >= a.length) return;
+  [a[i], a[j]] = [a[j], a[i]];
+  TE.dirty = true;
+  renderTE();
+  const btn = $(`#panel [data-act="${d < 0 ? 'te-up' : 'te-down'}"][data-i="${j}"]`) || $(`#panel [data-i="${j}"]`);
+  if (btn) btn.focus();
+}
+
+async function editField(i) {
+  const isNew = i == null;
+  const f = isNew ? { id: uid('f_'), label: '', type: 'number' } : clone(TE.t.fields[i]);
+  const typeOpts = Object.entries(TYPES).map(([k, m]) => `<option value="${k}" ${k === f.type ? 'selected' : ''}>${esc(m.name)}</option>`).join('');
+  const html = `
+    <label class="fld"><span class="lab">Name (Excel column heading)</span><input id="feLabel" type="text" value="${esc(f.label)}" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="e.g. RAZER 100"></label>
+    <label class="fld"><span class="lab">Type</span><select id="feType">${typeOpts}</select></label>
+    <div data-for="text number dropdown longtext scan"><label class="tgl"><span><b>Required</b><small>Can't save the visit without it</small></span><input type="checkbox" id="feReq" ${f.required ? 'checked' : ''}></label></div>
+    <div data-for="text">
+      <label class="tgl"><span><b>CAPITAL LETTERS</b><small>Keyboard starts in capitals; saved in capitals</small></span><input type="checkbox" id="feCaps" ${f.caps ? 'checked' : ''}></label>
+      <label class="tgl"><span><b>Suggest earlier entries</b><small>Shows values you typed before</small></span><input type="checkbox" id="feSug" ${f.suggest ? 'checked' : ''}></label>
+    </div>
+    <div data-for="number">
+      <label class="tgl"><span><b>Blank counts as 0 in Excel</b><small>Off: a blank stays an empty cell</small></span><input type="checkbox" id="feZero" ${f.blankZero === false ? '' : 'checked'}></label>
+      <label class="tgl"><span><b>Allow decimals</b><small>Off: whole numbers only</small></span><input type="checkbox" id="feDec" ${f.decimals ? 'checked' : ''}></label>
+    </div>
+    <div data-for="dropdown">
+      <label class="fld" style="margin-top:12px"><span class="lab">Choices, one per line, in order</span><textarea id="feOpts" rows="6">${esc((f.options || []).join('\n'))}</textarea></label>
+      <label class="fld"><span class="lab">New visits start on</span><select id="feStart"><option value="">Nothing chosen</option><option value="__last" ${f.remember ? 'selected' : ''}>The last choice used</option>${(f.options || []).map(o => `<option value="${esc(o)}" ${!f.remember && f.default === o ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select></label>
+
+    </div>
+    <div data-for="scan">
+      <label class="fld" style="margin-top:12px"><span class="lab">What to accept</span><select id="feRule">${Object.entries(RULES).map(([k, n]) => `<option value="${k}" ${(f.rule || 'serial') === k ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select></label>
+      <label class="tgl"><span><b>Several scans in one cell</b><small>Each scan goes on its own line</small></span><input type="checkbox" id="feMulti" ${f.multi !== false ? 'checked' : ''}></label>
+    </div>
+    <div data-for="photo">
+      <label class="fld" style="margin-top:12px"><span class="lab">Photos needed per visit</span><select id="feMin">${[1, 2, 3].map(n => `<option value="${n}" ${photoMin(f) === n ? 'selected' : ''}>At least ${n}</option>`).join('')}</select></label>
+      <label class="fld"><span class="lab">Most photos per visit</span><select id="feMax">${[1, 2, 3].map(n => `<option value="${n}" ${photoMax(f) === n ? 'selected' : ''}>Up to ${n}</option>`).join('')}</select></label>
+    </div>
+    <p class="muted small" id="feTypeNote"></p>
+    <p class="err" id="feErr"></p>`;
+  const r = await modal({
+    title: isNew ? 'Add field' : 'Edit field',
+    html,
+    buttons: [...(isNew ? [] : [{ id: 'del', label: 'Delete', danger: true }]), { id: 'cancel', label: 'Cancel' }, { id: 'ok', label: isNew ? 'Add' : 'Done', primary: true }],
+    onOpen: d => {
+      const sync = () => {
+        const ty = $('#feType', d).value;
+        $$('[data-for]', d).forEach(el => { el.hidden = !el.dataset.for.split(' ').includes(ty); });
+        const notes = { autoid: 'A new 6-character code is made for every visit, never repeated.', gps: 'Filled in from the phone\'s GPS when you save.', datetime: 'Stamped when you save. You can still change it on the visit.', section: 'A heading to group fields on the form. It is not an Excel column.', photo: 'Camera only. Date, time, store and GPS are stamped on each photo. In Excel these are the last columns (e.g. PHOTO 1, PHOTO 2, PHOTO 3), with links to the files in the photos folder.' };
+        let n = notes[ty] || '';
+        if (!isNew && ty !== f.type) n += (n ? ' ' : '') + 'Visits saved earlier keep their old values for this field.';
+        $('#feTypeNote', d).textContent = n;
+      };
+      $('#feType', d).addEventListener('change', sync);
+      sync();
+      $('#feOpts', d).addEventListener('input', () => { // keep "New visits start on" in step with the choices
+        const sel = $('#feStart', d), cur = sel.value;
+        const opts = $('#feOpts', d).value.split('\n').map(x => x.trim()).filter(Boolean);
+        sel.innerHTML = `<option value="">Nothing chosen</option><option value="__last">The last choice used</option>${opts.map(o => `<option value="${esc(o)}">${esc(o)}</option>`).join('')}`;
+        sel.value = cur === '__last' || opts.includes(cur) ? cur : '';
+      });
+      if (isNew) $('#feLabel', d).focus();
+    },
+    validate: (id, d) => {
+      if (id !== 'ok') return true;
+      const label = $('#feLabel', d).value.trim();
+      const ty = $('#feType', d).value;
+      if (!label) { $('#feErr', d).textContent = 'Give the field a name.'; return false; }
+      if (!(TYPES[ty] || {}).noExport && TE.t.fields.some((x, k) => k !== i && !(TYPES[x.type] || {}).noExport && x.label.trim().toLowerCase() === label.toLowerCase())) { $('#feErr', d).textContent = 'Another column already has this name.'; return false; }
+      if (ty === 'dropdown' && !$('#feOpts', d).value.split('\n').some(s => s.trim())) { $('#feErr', d).textContent = 'Add at least one choice.'; return false; }
+      if (ty === 'photo' && Number($('#feMin', d).value) > Number($('#feMax', d).value)) { $('#feErr', d).textContent = 'The most photos can’t be fewer than the photos needed.'; return false; }
+      return true;
+    }
+  });
+  if (r.id === 'del') {
+    const used = S.entries.some(e => e.templateId === TE.t.id && !isEmpty(f, e.values[f.id]));
+    if (used && !(await confirmBox(`Delete ${f.label}?`, 'Saved visits have values in this field. They will no longer appear in exports.', 'Delete', true))) return;
+    TE.t.fields.splice(i, 1);
+    TE.dirty = true;
+    renderTE();
+    return;
+  }
+  if (r.id !== 'ok') return;
+  const d = r.el;
+  const ty = $('#feType', d).value;
+  const nf = { id: f.id, label: $('#feLabel', d).value.trim(), type: ty };
+  if (['text', 'number', 'dropdown', 'longtext', 'scan'].includes(ty) && $('#feReq', d).checked) nf.required = true;
+  if (ty === 'text') { if ($('#feCaps', d).checked) nf.caps = true; if ($('#feSug', d).checked) nf.suggest = true; }
+  if (ty === 'number') { if ($('#feDec', d).checked) nf.decimals = true; if (!$('#feZero', d).checked) nf.blankZero = false; }
+  if (ty === 'dropdown') {
+    nf.options = $('#feOpts', d).value.split('\n').map(s => s.trim()).filter(Boolean);
+    const st = $('#feStart', d).value;
+    if (st === '__last') nf.remember = true;
+    else if (st && nf.options.includes(st)) nf.default = st;
+  }
+  if (ty === 'scan') { nf.rule = $('#feRule', d).value; nf.multi = $('#feMulti', d).checked; }
+  if (ty === 'photo') { nf.min = Number($('#feMin', d).value); nf.max = Number($('#feMax', d).value); }
+  if (isNew) TE.t.fields.push(nf); else TE.t.fields[i] = nf;
+  TE.dirty = true;
+  renderTE();
+  if (isNew) { const b = $('#panel .pbody'); if (b) b.scrollTop = b.scrollHeight; }
+}
+
+async function saveTE() {
+  const t = TE.t;
+  t.name = String(t.name || '').trim();
+  if (!t.name) { toast('Give the template a name'); $('#teName').focus(); return; }
+  t.sheetName = XLSXLite.safeSheetName(String(t.sheetName || '').trim() || t.name);
+  if (!exportCols(t).length) { toast('Add at least one field'); return; }
+  commit([{ op: 'set', path: `templates/${t.id}`, data: t }], 'Could not save the template').catch(() => {});
+  const i = S.templates.findIndex(x => x.id === t.id);
+  if (i >= 0) S.templates[i] = t; else S.templates.push(t);
+  const wasNew = TE.isNew;
+  if (wasNew) await setMeta('activeTemplateId', t.id);
+  TE = null;
+  closePanel();
+  show(S.view);
+  toast(wasNew ? `${t.name} created and in use` : `${t.name} saved`);
+}
+
+async function leaveTE() {
+  if (TE && TE.dirty && !(await confirmBox('Discard changes?', 'Your changes to this template will be lost.', 'Discard', true))) return;
+  TE = null;
+  closePanel();
+}
+async function deleteTE() {
+  const t = TE.t;
+  if (liveTemplates().length <= 1) { toast('Keep at least one template'); return; }
+  const users = S.accounts.filter(a => (a.templateIds || []).includes(t.id));
+  if (!(await confirmBox(`Remove ${t.name}?`, `${users.length ? `${users.map(a => a.name).join(', ')} will stop seeing it. ` : ''}Visits made with it are kept and can still be exported. You can bring it back from the Templates tab.`, 'Remove', true))) return;
+  const ops = [{ op: 'update', path: `templates/${t.id}`, data: { archived: true } }];
+  users.forEach(a => ops.push({ op: 'update', path: `accounts/${a.id}`, data: { templateIds: (a.templateIds || []).filter(x => x !== t.id) } }));
+  commit(ops, 'Could not remove the template').catch(() => {});
+  const live = S.templates.find(x => x.id === t.id);
+  if (live) live.archived = true;
+  users.forEach(a => { a.templateIds = (a.templateIds || []).filter(x => x !== t.id); });
+  TE = null;
+  closePanel();
+  show(S.view);
+  toast('Template removed');
+}
+function restoreTemplate(id) {
+  commit([{ op: 'update', path: `templates/${id}`, data: { archived: false } }], 'Could not bring the template back').catch(() => {});
+  const t = S.templates.find(x => x.id === id);
+  if (t) t.archived = false;
+  show(S.view);
+  toast('Template is back. Give it to helpers on the Team tab.');
+}
+
+function shareTE() {
+  const t = TE.t;
+  const data = { omniTemplate: 1, name: t.name, sheetName: t.sheetName, fields: t.fields };
+  const file = new File([JSON.stringify(data, null, 2)], `Template_${slug(t.name) || 'omni'}.json`, { type: 'application/json' });
+  shareOrDownload(file);
+}
+function importTemplate(text) {
+  let d;
+  try { d = JSON.parse(text); } catch (e) { toast('That file is not a template'); return; }
+  if (!d || !d.omniTemplate || !Array.isArray(d.fields)) { toast('That file is not a template'); return; }
+  let name = String(d.name || 'Imported');
+  while (S.templates.some(t => t.name === name)) name += ' (2)';
+  const t = { id: uid('tpl_'), name, sheetName: XLSXLite.safeSheetName(d.sheetName || name), createdAt: Date.now(), fields: d.fields.filter(f => f && f.id && f.label && TYPES[f.type]).map(f => clone(f)) };
+  commit([{ op: 'set', path: `templates/${t.id}`, data: t }], 'Could not import the template').catch(() => {});
+  S.templates.push(t);
+  show('templates');
+  toast(`Imported ${t.name}`);
+}
+
+/* ---------------- backup ---------------- */
+async function backup() {
+  toast('Collecting every visit…', { ms: 8000 });
+  const out = { omniBackup: 2, version: APP_VERSION, at: Date.now(), templates: S.templates, accounts: S.accounts.map(a => ({ id: a.id, name: a.name, role: a.role, active: a.active !== false, templateIds: a.templateIds || [] })), visits: [] };
+  try {
+    for (const a of S.accounts) (await Cloud.query(`accounts/${a.id}/visits`)).forEach(r => out.visits.push(Object.assign({ id: r.id }, r.data)));
+  } catch (e) { toast('Could not collect every visit. Check the internet connection.'); return; }
+  const file = new File([JSON.stringify(out)], `Shelfie_backup_${fileStamp()}.json`, { type: 'application/json' });
+  const r = await modal({ title: 'Backup ready', html: `<p>${plural(out.visits.length, 'visit')} from ${plural(S.accounts.length, 'account')}, and ${plural(S.templates.length, 'template')}.</p>`, buttons: [{ id: 'cancel', label: 'Close' }, { id: 'ok', label: 'Save backup file', primary: true }] });
+  if (r.id === 'ok') shareFiles([file]);
+}
+
+const fixJobDefault = t => {
+  const f = (t.fields || []).find(x => x.id === 'f_job' && x.type === 'dropdown');
+  if (f && (f.options || []).includes('Scheduled') && !f.default) { delete f.remember; f.default = 'Scheduled'; }
+  return t;
+};
+// Moves visits saved by the earlier phone-only version into this admin account.
+async function importOld(old, force) {
+  if (!old || (!force && LS.get('oldImported', false)) || !isAdmin()) return 0;
+  const ops = [];
+  const have = new Set(S.templates.map(t => t.id));
+  const oldT = old.templates || [];
+  oldT.forEach(t => { if (!have.has(t.id)) { const c = fixJobDefault(clone(t)); ops.push({ op: 'set', path: `templates/${c.id}`, data: c }); S.templates.push(c); } });
+  (old.entries || []).forEach(o => {
+    const e = { id: o.id, accountId: myAcc(), templateId: o.templateId, code: o.code || '', values: o.values || {}, createdAt: o.createdAt || Date.now(), updatedAt: o.updatedAt || o.createdAt || Date.now(), day: dayKey(o.createdAt || Date.now()), by: S.uid, adminExportedAt: o.exportedAt || null, selfExportedAt: o.exportedAt || null, adminExportId: o.exportId || null, selfExportId: null, reExport: !!o.reExport };
+    ops.push({ op: 'set', path: visitPath(e), data: visitDoc(e) });
+    serialOps(e, oldT.find(t => t.id === e.templateId) || tpl(e.templateId), null).forEach(x => ops.push(x));
+  });
+  (old.exports || []).forEach(x => ops.push({ op: 'set', path: `accounts/${myAcc()}/exports/${x.id}`, data: { by: 'admin', at: x.at, templateId: x.templateId, visitIds: x.entryIds || [], count: x.count || 0, fileName: x.fileName || '' } }));
+  const meta = {};
+  (old.meta || []).forEach(m => { meta[m.key] = m.value; });
+  if (meta.settings && !LS.get('settings', null)) setMeta('settings', meta.settings);
+  if (meta.activeTemplateId && !LS.get('activeTemplateId', null)) setMeta('activeTemplateId', meta.activeTemplateId);
+  LS.set('oldImported', true);
+  S.oldCount = 0;
+  if (ops.length) commit(ops, 'Could not move the earlier visits').catch(() => {});
+  return (old.entries || []).length;
+}
+// A backup file saved by the earlier phone-only version (Settings › Save backup file there).
+async function importBackupFile(text) {
+  let d = null;
+  try { d = JSON.parse(text); } catch (e) { /* not JSON */ }
+  if (!d || d.omniBackup !== 1 || !Array.isArray(d.entries)) { toast('That isn’t an Omni Data backup file'); return; }
+  const have = new Set(S.entries.map(e => e.id));
+  const fresh = d.entries.filter(e => !have.has(e.id));
+  if (!fresh.length && (d.templates || []).every(t => S.templates.some(x => x.id === t.id))) { toast('Everything in that backup is already here'); return; }
+  if (!(await confirmBox('Import this backup?', `Adds ${plural(fresh.length, 'visit')} to your admin account${(d.templates || []).length ? ', plus any templates that aren’t here yet' : ''}. Visits already here are left as they are.`, 'Import'))) return;
+  const n = await importOld({ templates: d.templates || [], entries: fresh, exports: d.exports || [] }, true);
+  toast(`Imported ${plural(n, 'visit')}`);
+  show(S.view);
+}
+async function checkOldLocal() {
+  if (!isAdmin() || LS.get('oldImported', false)) return;
+  const old = await OldLocal.read();
+  S.oldCount = old ? (old.entries || []).length : 0;
+  if (!S.oldCount) LS.set('oldImported', true);
+  scheduleRender();
+}
+
+/* ---------------- events ---------------- */
+const ACTIONS = {
+  new: () => {
+    const d = loadDraft();
+    if (d && tpl(d.templateId) && !tpl(d.templateId).archived) return openEntry(null, d);
+    openEntry(null);
+  },
+  resume: () => { const d = loadDraft(); if (d) openEntry(null, d); },
+  edit: el => openEntry(el.dataset.id),
+  more: () => { S.limit += 300; renderVisitList(); },
+  'pick-tpl': () => pickTemplate(),
+  'pick-person': () => pickPerson(),
+  'tip-done': () => { try { localStorage.setItem('shelfie.tipDone', '1'); } catch (e) { /* ignore */ } VIEWS.visits(); },
+  install: () => { if (S.installEvt) { S.installEvt.prompt(); S.installEvt = null; } },
+  'form-save': () => saveEntry(),
+  'form-cancel': () => leaveForm(),
+  'form-delete': () => deleteEntry(),
+  scan: el => openScanner(el.dataset.fid),
+  'view-photo': el => viewPhoto(el.dataset.fid, Number(el.dataset.i)),
+  'del-photo': async el => { if (await confirmBox('Delete this photo?', 'It is removed from this visit when you save.', 'Delete', true)) removePhoto(el.dataset.fid, Number(el.dataset.i)); },
+  'type-scan': el => typeScan(el.dataset.fid),
+  unscan: async el => {
+    const fid = el.dataset.fid, i = Number(el.dataset.i);
+    const list = asArr(F.values[fid]).slice();
+    if (!(await confirmBox('Remove this range?', list[i], 'Remove', true))) return;
+    list.splice(i, 1);
+    F.values[fid] = list; F.dirty = true; saveDraft();
+    renderScanField(fid);
+  },
+  gps: () => gpsChipTap(),
+  dt: el => editDateTime(el.dataset.fid),
+  'export-all': () => doAdminExport(adminGroups(), false),
+  'export-all-dl': () => doAdminExport(adminGroups(), true),
+  'export-one': el => doAdminExport(adminGroups().filter(g => g.acc.id === el.dataset.acc && g.t.id === el.dataset.tid), false),
+  reshare: el => reshare(el.dataset.id),
+  'edit-tpl': el => openTemplateEditor(tpl(el.dataset.id), false),
+  'new-tpl': () => newTemplate(),
+  'import-tpl': () => { S.fileMode = 'template'; $('#fileIn').value = ''; $('#fileIn').click(); },
+  'restore-tpl': el => restoreTemplate(el.dataset.id),
+  'te-cancel': () => leaveTE(),
+  'te-save': () => saveTE(),
+  'te-field': el => editField(Number(el.dataset.i)),
+  'te-add': () => editField(null),
+  'te-up': el => moveField(Number(el.dataset.i), -1),
+  'te-down': el => moveField(Number(el.dataset.i), 1),
+  'te-use': async () => {
+    const id = TE.t.id;
+    if (TE.dirty) await saveTE(); else { TE = null; closePanel(); }
+    if (S.templates.some(t => t.id === id)) { await setMeta('activeTemplateId', id); S.search = ''; show('visits'); toast(`Now using ${tpl(id).name}`); }
+  },
+  'te-dup': () => { const t = clone(TE.t); t.id = uid('tpl_'); t.name = `Copy of ${t.name}`; t.sheetName = XLSXLite.safeSheetName(t.name); t.createdAt = Date.now(); delete t.archived; openTemplateEditor(t, true); },
+  'te-share': () => shareTE(),
+  'te-delete': () => deleteTE(),
+  'add-helper': () => addHelper(),
+  'open-acc': el => openAccount(el.dataset.id),
+  'ae-cancel': () => leaveAE(),
+  'ae-save': () => saveAE(),
+  'copy-link': () => { readAE(); copyText(joinLink(AE.a.joinCode), 'Link copied'); },
+  'share-link': () => { readAE(); shareLink(AE.a.name, joinLink(AE.a.joinCode)); },
+  'new-link': () => newLink(),
+  'remove-dev': el => removeDevice(el.dataset.id),
+  'toggle-acc': () => toggleAccount(),
+  backup: () => backup(),
+  'import-backup': () => { S.fileMode = 'oldbackup'; $('#fileIn').value = ''; $('#fileIn').click(); },
+  'import-old': async () => { const n = await importOld(await OldLocal.read()); toast(n ? `Moved ${plural(n, 'visit')} into Shelfie` : 'Nothing to move'); show(S.view); },
+  join: () => joinWith($('#joinCode') ? $('#joinCode').value : ''),
+  'paste-code': async () => {
+    try { const t = await navigator.clipboard.readText(); const m = String(t).match(/join=([A-Za-z0-9-]+)/); $('#joinCode').value = fmtCode(m ? m[1] : t); }
+    catch (e) { toast('Press and hold the box, then tap Paste'); $('#joinCode').focus(); }
+  },
+  'copy-code': el => copyText(fmtCode(el.dataset.code), 'Code copied'),
+  'join-here': el => { S.joinHere = true; screenJoinForm(el.dataset.code); },
+  claim: () => claimAdmin(),
+  'show-join': () => screenJoinForm(''),
+  reload: () => location.reload(),
+  check: async () => {
+    const out = $('#chk');
+    out.innerHTML = '<p>Checking…</p>';
+    const files = ['barcode-detector.js', 'zxing_reader.wasm', 'quagga.min.js', 'zxing-js.min.js', 'app.js', 'xlsx.js', 'icon-180.png'];
+    const st = await Promise.all(files.map(fileStatus));
+    let engine;
+    try { await getDetector('serial'); engine = ENGINE.name || 'Working'; } catch (e) { engine = 'Not working. ' + scannerProblem(); }
+    const cam = navigator.mediaDevices && navigator.mediaDevices.getUserMedia ? 'available' : (window.isSecureContext ? 'not available in this browser' : 'needs the https:// link');
+    if (!$('#chk')) return;
+    out.innerHTML = `<p style="margin-top:12px"><b>Scanner:</b> ${esc(engine)}<br><b>Camera:</b> ${esc(cam)}<br><b>Address:</b> ${esc(location.protocol + '//' + location.host + location.pathname)}</p>
+      <ul class="hist">${files.map((f, i) => `<li><div><b>${esc(f)}</b><span>${esc(st[i] === 'ok' ? 'found' : st[i])}</span></div></li>`).join('')}</ul>
+      ${ENGINE.problems.length ? `<p class="muted">${esc(ENGINE.problems.join(' · '))}</p>` : ''}`;
+  }
+};
+
+function bind() {
+  document.addEventListener('click', e => {
+    const tab = e.target.closest('#tabs button');
+    if (tab) { show(tab.dataset.view); window.scrollTo(0, 0); return; }
+    if (e.target.closest('[data-pguard]') && !e.target.matches('input[data-photo]')) { photoGuard(e); return; }
+    const a = e.target.closest('[data-act]');
+    if (!a || a.disabled) return;
+    const fn = ACTIONS[a.dataset.act];
+    if (fn) fn(a, e);
+  });
+  document.addEventListener('input', e => {
+    if (e.target.id === 'q') { S.search = e.target.value; S.limit = 150; renderVisitList(); return; }
+    if (e.target.closest('#form')) return onFormInput(e);
+    if (e.target.closest('#teForm')) return onTEInput(e);
+  });
+  document.addEventListener('change', e => {
+    if (e.target.dataset && e.target.dataset.set) {
+      const s = settings();
+      s[e.target.dataset.set] = e.target.checked;
+      setMeta('settings', s);
+      return;
+    }
+    if (e.target.dataset && e.target.dataset.photo) { onPhotoPicked(e.target); return; }
+    if (e.target.closest('#form') && e.target.tagName === 'SELECT') onFormInput(e);
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || !e.target.closest || !e.target.closest('#form') || e.target.tagName !== 'INPUT') return;
+    e.preventDefault();
+    const all = $$('#form [data-fid]').filter(el => el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA');
+    const next = all[all.indexOf(e.target) + 1];
+    if (next) next.focus(); else e.target.blur();
+  });
+  $('#fileIn').addEventListener('change', e => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    file.text().then(text => {
+      if (S.fileMode === 'oldbackup') importBackupFile(text);
+      else importTemplate(text);
+    });
+  });
+  ['loadedmetadata', 'resize', 'playing'].forEach(ev => $('#scVideo').addEventListener(ev, () => { SC.fitKey = ''; fitVideo(); }));
+  window.addEventListener('resize', () => { if (!$('#scanner').hidden) { SC.fitKey = ''; fitVideo(); } });
+  $('#scClose').addEventListener('click', closeScanner);
+  $('#scDone').addEventListener('click', closeScanner);
+  $('#scType').addEventListener('click', () => typeScan(SC.fid));
+  $('#scTorch').addEventListener('click', () => {
+    if (!SC.track) return;
+    SC.torch = !SC.torch;
+    SC.track.applyConstraints({ advanced: [{ torch: SC.torch }] }).catch(() => { SC.torch = false; });
+    $('#scTorch').classList.toggle('on', SC.torch);
+  });
+  $('#scZoom').addEventListener('click', () => {
+    if (!SC.track) return;
+    SC.zoom = SC.zoom > 1 ? 1 : 2;
+    SC.track.applyConstraints({ advanced: [{ zoom: SC.zoom }] }).catch(() => {});
+    $('#scZoom').textContent = SC.zoom > 1 ? '1×' : '2×';
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && F && F.isNew && F.dirty) saveDraft(true); // e.g. while the camera app is open
+    if ($('#scanner').hidden) return;
+    if (document.hidden) { SC.running = false; clearTimeout(SC.timer); stopCamera(); }
+    else if (SC.det) { startCamera().then(() => { SC.running = true; scanLoop(); }).catch(() => setScMsg('Camera stopped. Close and tap Scan again.', 'bad')); }
+  });
+  window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); S.installEvt = e; if (S.view === 'visits' && !panelOpen) VIEWS.visits(); });
+}
+
+function registerSW() {
+  if (!('serviceWorker' in navigator) || !(location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) return;
+  const had = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!had) return;
+    toast('Shelfie was updated', { action: 'Reload', onAction: () => location.reload(), ms: 15000 });
+  });
+}
+
+/* ---------------- shared database: sign-in, joining and live data ---------------- */
+// Writes go to this phone's copy at once and to the server when online (up to 450 changes per batch).
+function commit(ops, what) {
+  const chunks = [];
+  for (let i = 0; i < ops.length; i += 450) chunks.push(ops.slice(i, i + 450));
+  return chunks.reduce((p, c) => p.then(() => Cloud.batch(c)), Promise.resolve()).catch(err => {
+    console.warn(what, err);
+    toast(err && err.code === 'permission-denied' ? `${what}: this account isn't allowed to do that` : `${what}. ${shortErr(err)}`);
+    scheduleRender();
+    throw err;
+  });
+}
+const L = new Map(), VQ = {}, EXQ = {}, TQ = {};
+function listen(key, start) {
+  stop(key);
+  try { L.set(key, start()); } catch (e) { console.warn(key, e); }
+}
+function stop(key) { const off = L.get(key); if (off) { try { off(); } catch (e) { /* ignore */ } } L.delete(key); }
+function stopData() {
+  [...L.keys()].forEach(k => { if (k !== 'device' && k !== 'account') stop(k); });
+  Object.keys(VQ).forEach(k => delete VQ[k]);
+  Object.keys(EXQ).forEach(k => delete EXQ[k]);
+  Object.keys(TQ).forEach(k => delete TQ[k]);
+  S.entries = []; S.exports = []; S.templates = []; S.devices = []; S.accounts = [];
+  S.started = false;
+}
+const onListenError = err => console.warn('listener', err && err.code, err);
+function mergeVisits() {
+  const m = new Map();
+  Object.values(VQ).forEach(arr => arr.forEach(e => { const p = m.get(e.id); if (!p || (e.updatedAt || 0) >= (p.updatedAt || 0)) m.set(e.id, e); }));
+  S.entries = [...m.values()];
+  scheduleRender();
+}
+function listenVisits(acc) {
+  const cutoff = Date.now() - 31 * 864e5;
+  const coll = `accounts/${acc}/visits`;
+  const take = key => docs => { VQ[key] = docs.map(d => Object.assign({}, d.data, { id: d.id, accountId: acc, pending: !!d.pending })); mergeVisits(); };
+  listen(`v:${acc}:recent`, () => Cloud.listenQuery(coll, [['createdAt', '>=', cutoff]], take(`v:${acc}:recent`), onListenError));
+  listen(`v:${acc}:new`, () => Cloud.listenQuery(coll, [['adminExportedAt', '==', null]], take(`v:${acc}:new`), onListenError));
+  if (!isAdmin()) return; // only the admin exports
+  listen(`x:${acc}`, () => Cloud.listenQuery(`accounts/${acc}/exports`, [['by', '==', 'admin']], docs => {
+    EXQ[acc] = docs.map(d => Object.assign({}, d.data, { id: d.id, accountId: acc }));
+    S.exports = [].concat(...Object.values(EXQ));
+    scheduleRender();
+  }, onListenError));
+}
+
+function unlistenVisits(acc) {
+  ['recent', 'new'].forEach(k => { stop(`v:${acc}:${k}`); delete VQ[`v:${acc}:${k}`]; });
+  stop(`x:${acc}`); delete EXQ[acc];
+  S.exports = [].concat(...Object.values(EXQ));
+  mergeVisits();
+}
+function startAdmin() {
+  listen('accounts', () => Cloud.listenQuery('accounts', [], docs => {
+    S.accounts = docs.map(d => Object.assign({}, d.data, { id: d.id })).sort(accSort);
+    const ids = new Set(S.accounts.map(a => a.id));
+    S.accounts.forEach(a => { if (!L.has(`v:${a.id}:recent`)) listenVisits(a.id); });
+    [...L.keys()].filter(k => k.startsWith('v:') && k.endsWith(':recent')).map(k => k.split(':')[1]).forEach(id => { if (!ids.has(id)) unlistenVisits(id); });
+    if (S.person !== 'all' && !ids.has(S.person)) S.person = 'all';
+    if (!S.cleanupTimer) S.cleanupTimer = setTimeout(cleanupPhotos, 20000); // clears photos exported 90+ days ago
+    scheduleRender();
+  }, onListenError));
+  listen('devices', () => Cloud.listenQuery('devices', [], docs => { S.devices = docs.map(d => Object.assign({}, d.data, { id: d.id })); scheduleRender(); }, onListenError));
+  listen('templates', () => Cloud.listenQuery('templates', [], (docs, meta) => {
+    S.templates = docs.map(d => Object.assign({}, d.data, { id: d.id }));
+    if (!docs.length) {
+      if (!(meta && meta.fromCache)) seedTemplates();
+      else setTimeout(async () => { // the phone's copy is empty: ask the server before creating anything
+        if (S.templates.length) return;
+        try { if (!(await withTimeout(Cloud.query('templates'), 8000)).length) seedTemplates(); } catch (e) { /* offline: try next time */ }
+      }, 1500);
+    }
+    scheduleRender();
+  }, onListenError));
+}
+async function seedTemplates() {
+  if (S.seeding || S.templates.length) return;
+  S.seeding = true;
+  const old = await OldLocal.read();
+  if (old && (old.templates || []).length && !LS.get('oldImported', false)) await importOld(old);
+  if (!S.templates.length) {
+    const d = defaultTemplate();
+    commit([{ op: 'set', path: `templates/${d.id}`, data: d }], 'Could not create the first template').catch(() => {});
+    S.templates.push(d);
+  }
+  scheduleRender();
+}
+function syncHelperTemplates() {
+  const ids = (S.me.account && S.me.account.templateIds) || [];
+  [...L.keys()].filter(k => k.startsWith('t:')).forEach(k => { const id = k.slice(2); if (!ids.includes(id)) { stop(k); delete TQ[id]; } });
+  ids.forEach(id => {
+    if (L.has('t:' + id)) return;
+    listen('t:' + id, () => Cloud.listenDoc(`templates/${id}`, d => {
+      if (d) TQ[id] = Object.assign({}, d, { id }); else delete TQ[id];
+      S.templates = Object.values(TQ);
+      scheduleRender();
+    }, () => { delete TQ[id]; S.templates = Object.values(TQ); scheduleRender(); }));
+  });
+  S.templates = Object.values(TQ).filter(t => ids.includes(t.id));
+}
+function startHelper() {
+  S.accounts = [S.me.account];
+  listenVisits(myAcc());
+  syncHelperTemplates();
+}
+function onJoined(dev) {
+  if (S.me && S.me.accountId === dev.accountId) { S.me.device = Object.assign({}, dev, { id: S.uid }); return; }
+  stopData();
+  S.me = { accountId: dev.accountId, device: Object.assign({}, dev, { id: S.uid }), account: null, role: null };
+  gate('<h1>Shelfie</h1>', '<p class="empty">Loading…</p>');
+  listen('account', () => Cloud.listenDoc(`accounts/${dev.accountId}`, onAccount, err => screenError('This phone could not open its account.', err)));
+  if (Date.now() - (dev.lastSeen || 0) > 6 * 3600e3) commit([{ op: 'update', path: `devices/${S.uid}`, data: { lastSeen: Date.now(), name: deviceName() } }], 'Could not update this phone').catch(() => {});
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+}
+function onAccount(acc) {
+  if (!S.me) return;
+  if (!acc) { screenError('This account no longer exists. Ask your admin for a new join link.'); return; }
+  const roleChanged = S.me.role && S.me.role !== acc.role;
+  S.me.account = Object.assign({}, acc, { id: S.me.accountId });
+  S.me.role = acc.role;
+  if (acc.active === false) {
+    stopData();
+    gate('<h1>Shelfie</h1><p class="sub">Account switched off</p>', `<div class="card"><h2>${esc(acc.name)} is switched off</h2><p>Your admin has paused this account. Visits already sent are safe. It opens again as soon as your admin switches it back on.</p></div>`);
+    return;
+  }
+  if (!S.started || roleChanged) {
+    if (roleChanged) stopData();
+    S.started = true;
+    if (acc.role === 'admin') { startAdmin(); checkOldLocal(); } else startHelper();
+    show(S.view || 'visits');
+    return;
+  }
+  if (acc.role === 'admin') { const i = S.accounts.findIndex(a => a.id === S.me.accountId); if (i >= 0) S.accounts[i] = S.me.account; }
+  else { S.accounts = [S.me.account]; syncHelperTemplates(); }
+  scheduleRender();
+}
+function onNotJoined() {
+  const was = S.me ? (S.me.account ? S.me.account.name : 'its account') : null;
+  stop('account');
+  stopData();
+  S.me = null;
+  showJoin(was);
+}
+
+/* ---------------- screens before joining ---------------- */
+function gate(top, main) { $('#tabs').hidden = true; $('#fab').hidden = true; setTop(top); setMain(main); }
+function screenNoConfig() {
+  gate('<h1>Shelfie</h1><p class="sub">Not connected to a database yet</p>', `<div class="card"><h2>One setup step left</h2><p>This copy of Shelfie doesn't know which Firebase database to use. Put your Firebase settings into <b>config.js</b> on GitHub, then open Shelfie again.</p></div>`);
+}
+function screenError(msg, err) {
+  if (err) console.warn(msg, err);
+  gate('<h1>Shelfie</h1>', `<div class="card"><h2>${esc(msg)}</h2>${err ? `<p class="muted small">${esc(shortErr(err))}</p>` : ''}<div class="row" style="margin-top:12px"><button type="button" class="btn pink" data-act="reload">Try again</button></div></div>`);
+}
+async function showJoin(removedFrom) {
+  const code = codeFromHash() || LS.get('pendingCode', '');
+  if (!code) {
+    let setup = true;
+    try { setup = !!(await withTimeout(Cloud.get('config/setup'), 10000)); } catch (e) { setup = true; }
+    if (S.me) return; // joined meanwhile
+    if (!setup) return screenClaim();
+  }
+  const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+  if (code && ios && !isStandalone() && !S.joinHere) return screenAddToHome(code);
+  screenJoinForm(code, removedFrom);
+}
+function screenAddToHome(code) {
+  gate('<h1>Join Shelfie</h1><p class="sub">Two minutes, once</p>', `<div class="card"><h2>Your join code</h2><p class="code">${esc(fmtCode(code))}</p>
+      <div class="row"><button type="button" class="btn pink" data-act="copy-code" data-code="${esc(code)}">Copy code</button></div>
+      <ol class="steps"><li>Tap <b>Copy code</b> above.</li><li>Tap the <b>Share</b> button in Safari, then <b>Add to Home Screen</b>, then <b>Add</b>.</li><li>Open <b>Shelfie</b> from your Home Screen and tap <b>Paste</b>, then <b>Join</b>.</li></ol>
+      <p class="muted small">iPhone keeps Home Screen apps separate from Safari, which is why the code is pasted inside the app.</p></div>
+    <button type="button" class="link" data-act="join-here" data-code="${esc(code)}">Use Shelfie in Safari instead</button>`);
+}
+function screenJoinForm(code, removedFrom) {
+  gate('<h1>Join Shelfie</h1><p class="sub">Use the join link or code from your admin</p>', `${removedFrom ? `<div class="banner"><p>This phone was removed from <b>${esc(removedFrom)}</b>. Join again with the link from your admin.</p></div>` : ''}
+    <div class="card"><label class="fld"><span class="lab">Join code</span><input id="joinCode" type="text" value="${esc(code ? fmtCode(code) : '')}" placeholder="XXXX-XXXX-XXXX" autocapitalize="characters" autocomplete="off" autocorrect="off" spellcheck="false"></label>
+      <div class="row"><button type="button" class="btn ghost" data-act="paste-code">Paste</button><button type="button" class="btn pink" data-act="join">Join</button></div>
+      <p class="err" id="joinErr"></p>
+      <p class="muted small">The code is in the join link your admin sent you. Pasting the whole link works too.</p></div>`);
+}
+function screenClaim() {
+  gate('<h1>Set up Shelfie</h1><p class="sub">First time only</p>', `<div class="card"><h2>Make this phone the admin</h2><p>Nobody has set up this Shelfie database yet. The first phone or computer to do it becomes the admin, who sees everyone's visits and adds helpers.</p><p class="muted small">Only do this on your own phone or computer.</p>
+      <div class="row" style="margin-top:12px"><button type="button" class="btn pink" data-act="claim">Make this the admin</button></div><p class="err" id="claimErr"></p></div>
+    <button type="button" class="link" data-act="show-join">I have a join link from my admin</button>`);
+}
+async function joinWith(raw) {
+  const m = String(raw || '').match(/join=([A-Za-z0-9-]+)/);
+  const code = normCode(m ? m[1] : raw);
+  const err = t => { const e = $('#joinErr'); if (e) e.textContent = t; };
+  if (code.length !== 12) { err('A join code has 12 letters and numbers, like ABCD-EFGH-JKLM.'); return; }
+  err('Joining…');
+  let jc;
+  try { jc = await withTimeout(Cloud.get(`joinCodes/${code}`), 12000); } catch (e) { err('Couldn’t check the code. Check the internet connection and try again.'); return; }
+  if (!jc) { err('This code doesn’t work. It may have been replaced. Ask your admin for the latest link.'); return; }
+  const now = Date.now();
+  try {
+    await withTimeout(Cloud.batch([
+      { op: 'set', path: `devices/${S.uid}`, data: { accountId: jc.accountId, code, name: deviceName(), joinedAt: now, lastSeen: now } },
+      { op: 'update', path: `accounts/${jc.accountId}`, data: { deviceCount: { __inc: 1 } } }
+    ]), 15000);
+  } catch (e) {
+    err(e && e.code === 'permission-denied' ? `This link can't add another phone to ${jc.name}. It may already be on the allowed number of phones, or the account is switched off. Ask your admin to remove an old phone.` : 'Couldn’t join. Check the internet connection and try again.');
+    return;
+  }
+  LS.set('pendingCode', '');
+  if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+}
+async function claimAdmin() {
+  const err = t => { const e = $('#claimErr'); if (e) e.textContent = t; };
+  err('Setting up…');
+  const code = newJoinCode(), now = Date.now();
+  try {
+    await withTimeout(Cloud.batch([
+      { op: 'set', path: 'config/setup', data: { claimedBy: S.uid, at: now } },
+      { op: 'set', path: 'accounts/admin', data: { name: 'Admin', role: 'admin', maxDevices: 2, deviceCount: 1, active: true, templateIds: [], joinCode: code, createdAt: now } },
+      { op: 'set', path: `joinCodes/${code}`, data: { accountId: 'admin', name: 'Admin' } },
+      { op: 'set', path: `devices/${S.uid}`, data: { accountId: 'admin', code: 'setup', name: deviceName(), joinedAt: now, lastSeen: now } }
+    ]), 15000);
+  } catch (e) {
+    err(e && e.code === 'permission-denied' ? 'Shelfie has already been set up. Use a join link instead.' : 'Couldn’t set up. Check the internet connection and try again.');
+  }
+}
+
+let renderTimer = null, renderPending = false;
+function scheduleRender() {
+  renderPending = true;
+  clearTimeout(renderTimer);
+  renderTimer = setTimeout(doRender, 60);
+}
+function doRender() {
+  if (!S.me || !S.started) return;
+  if (panelOpen || $('#dlg').open) return; // done when the panel or dialog closes
+  renderPending = false;
+  const act = document.activeElement;
+  const y = window.scrollY;
+  if (S.view === 'visits' && act && act.id === 'q') { renderVisitsTop(); renderVisitList(); return; }
+  if (act && act.closest && act.closest('#main') && /INPUT|TEXTAREA|SELECT/.test(act.tagName)) { renderPending = true; return; }
+  show(S.view);
+  window.scrollTo(0, y);
+}
+
+async function boot() {
+  bind();
+  S.meta = { activeTemplateId: LS.get('activeTemplateId', null), lastChoice: LS.get('lastChoice', {}), settings: LS.get('settings', {}) };
+  const code = codeFromHash();
+  if (code) LS.set('pendingCode', code);
+  registerSW();
+  const cfg = window.OMNI_FIREBASE_CONFIG;
+  if (!cfg && Cloud.kind !== 'mock') return screenNoConfig();
+  gate('<h1>Shelfie</h1>', '<p class="empty">Connecting…</p>');
+  try { await Cloud.init(cfg); } catch (e) { return screenError('Shelfie could not start its database.', e); }
+  try { S.uid = await Cloud.signIn(); } catch (e) { return screenError(navigator.onLine ? 'Shelfie could not sign this phone in.' : 'Connect to the internet the first time you open Shelfie.', e); }
+  listen('device', () => Cloud.listenDoc(`devices/${S.uid}`, dev => (dev ? onJoined(dev) : onNotJoined()), err => screenError('Shelfie could not check this phone.', err)));
+  window.addEventListener('online', scheduleRender);
+  window.addEventListener('offline', scheduleRender);
+  window.addEventListener('hashchange', () => { const c = codeFromHash(); if (c && !S.me) { LS.set('pendingCode', c); showJoin(null); } });
+}
+
+window.OMNI = { S, version: APP_VERSION };
+boot();

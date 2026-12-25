@@ -1,0 +1,112 @@
+# Shelfie – store visits with proof photos
+
+Shelfie records store visits: store number, job type, GPS location, date and time, remarks, product quantities, SERIAL RANGE barcode scans and **proof-of-visit photos**. It works like Omni Data 2 (admin, helpers, shared team account, fast sync, works with no signal), with these differences:
+
+- **Photo field:** every visit needs at least 1 photo and can have up to 3 (the admin can change this per template). Photos come from the camera only.
+- **Stamp:** each photo gets a band at the bottom with the date, time, store number and GPS position.
+- **Only the admin exports.** Helpers add, edit and view their own visits. They have no Export tab.
+- **Export = one ZIP per person**, for example `Shelfie_Ali_2026-12-25_1830.zip`. Each ZIP holds:
+  - `visit-details.xlsx`, where the photo columns are the last columns (PHOTO 1, PHOTO 2, PHOTO 3). Each cell shows the photo's file name, and clicking it opens the photo.
+  - a `photos` folder, with names like `2026-12-25_3008.jpg`, `2026-12-25_3008_2.jpg` (2nd photo) and `2026-12-25_3008b.jpg` (a second visit to the same store that day).
+
+Unzip the file before opening the Excel file, so the links can find the photos folder next to it.
+
+## Setup, in this order (about 15 minutes, once)
+
+Shelfie uses its **own** Firebase project, separate from Omni Data.
+
+### 1. Create the Firebase database (free, no credit card)
+
+1. Go to <https://console.firebase.google.com> and click **Create a project**. Name it `shelfie`, turn **off** Google Analytics, and click **Create project**.
+2. In the left menu, open **Databases & Storage › Firestore** and click **Create database**.
+   - If it asks for an edition, pick **Standard**.
+   - Choose the location **asia-southeast1 (Singapore)**.
+   - Choose **Start in production mode**, then click **Create**.
+3. Still in Firestore, open the **Rules** tab. Delete everything in the box, paste the whole content of `firestore.rules` from this folder, and click **Publish**.
+4. Open **Security › Authentication** (click **Get started** if it shows). On the **Sign-in method** tab, click **Anonymous**, switch it on, and click **Save**.
+5. Click the gear icon next to **Project Overview**, then **Project settings**. Under **Your apps**, click the **</>** (web) icon, name it `Shelfie`, leave Firebase Hosting unticked, and click **Register app**. The grey code box shows `const firebaseConfig = { ... }`.
+
+### 2. Firebase settings in config.js
+
+Already done: `config.js` holds the settings for the project **shelfie-68d62**. If you ever make a new Firebase project, replace the values in `config.js` with the new project's `firebaseConfig`. It looks like this:
+
+```js
+window.OMNI_FIREBASE_CONFIG = {
+  apiKey: "…",
+  authDomain: "shelfie-xxxx.firebaseapp.com",
+  projectId: "shelfie-xxxx",
+  storageBucket: "shelfie-xxxx.firebasestorage.app",
+  messagingSenderId: "…",
+  appId: "…"
+};
+```
+
+These values only identify your database. The rules you published are what protect the data.
+
+### 3. Upload to GitHub
+
+Upload **all the files in this folder** to your `Shelfie` repository (there are no sub-folders): **Add file › Upload files**, drag them all in, then **Commit changes**. Turn on **Settings › Pages** (branch `main`, folder `/ (root)`) if it isn't on yet.
+
+### 4. Become the admin on your iPhone
+
+Open the Shelfie link in Safari, add it to the Home Screen, and open it from there. Tap **Make this the admin**. Only the first device can do this.
+
+### 5. Add your helpers
+
+On the **Team** tab, tap **Add helper**. Enter a name, the number of phones (2 for the shared team) and their templates, then **Share** the join link.
+
+- **iPhone:** the link shows a join code. The helper adds Shelfie to the Home Screen, opens it from there, and pastes the code.
+- **Android:** the link joins straight away.
+
+## Everyday use
+
+- **Taking photos:** type the store number first (it goes on the photo), then tap **Take photo**. Tap a photo to see it full size. Tap × to remove it.
+  - The camera opens directly.
+  - A photo picked from the gallery, or taken more than 10 minutes earlier, is refused.
+  - A visit can't be saved until it has the minimum number of photos.
+- **Unsaved visit:** if the phone closes the app while the camera is open, the visit and its photos come back as **Unsaved visit › Continue**.
+- **Export tab** (admin only):
+  - **Export all** makes one ZIP per person with their new visits. You can also export one person on their own.
+  - Shelfie collects the photos first. Then tap **Share** (iPhone: choose **Save to Files**), or **Save files** on a computer.
+  - **Share again** rebuilds an earlier export as the visits are now.
+- **Helpers:**
+  - Each visit shows **New** until you export it, then **Collected**.
+  - Helpers can still edit a collected visit. It then goes into your next export again.
+  - Helpers can delete a visit only until you have exported it.
+- **Templates tab:** open a template, then the PHOTO field, to set the number of photos needed (1–3) and the most allowed (1–3). You can add a photo field to any template.
+
+## Photo storage and the free plan
+
+Photos are stored in the Firestore database itself, so no credit card is needed.
+
+- Each photo is shrunk to 1280 pixels on its long side, usually 100–300 KB.
+- **Clean-up:** about once a day, the admin's phone deletes photos that were **exported more than 90 days ago**.
+  - Photos that were never exported are never deleted.
+  - Visits themselves are never deleted, only their old photos. In the app those show as "Cleared after export".
+  - In "Share again" files, those photos are named with "(cleared)".
+- **Free limit:** 1 GiB of storage. At 600 visits a month with 1–2 photos each, expect roughly 0.5–0.7 GiB at the busiest point.
+- **Checking usage:** see **Databases & Storage › Firestore › Usage** in the Firebase console.
+- **Keep the ZIPs.** After 90 days they are the only copy of the photos.
+
+## If something doesn't work
+
+- **"One setup step left":** `config.js` still says `null`. Do step 2 and upload `config.js` again.
+- **"Could not sign this phone in":** check the internet connection and that **Anonymous** sign-in is on.
+- **"this account isn't allowed to do that":** the rules weren't published, or are Omni Data's. Paste Shelfie's `firestore.rules` again and click **Publish**.
+- **Camera doesn't open:** iPhone: Settings › Safari › Camera › Allow. Android: allow the camera for Chrome.
+- **Scanning won't start:** Settings › Check scanner shows which part is missing.
+
+## Updating the app later
+
+Upload the changed files. Then, in `sw.js`, change the `VERSION` line (for example `shelfie-v1.0.1`). `config.js` is always fetched fresh.
+
+## Files
+
+- `index.html`, `app.css`, `app.js`: the app
+- `cloud.js`: connection to the Firebase database
+- `config.js`: which Firebase database to use (your settings)
+- `firestore.rules`: security rules to paste into Firebase
+- `xlsx.js`: writes the Excel file and the ZIP
+- `sw.js`: lets the app open with no signal
+- `manifest.webmanifest`, `icon-*.png`, `favicon-32.png`: Home Screen name and icon
+- `firebase.js`, `barcode-detector.js`, `zxing_reader.wasm`, `quagga.min.js`, `zxing-js.min.js`, `hg-*.woff2`: Firebase, the barcode readers and the font, bundled so everything works offline (licences in `LICENSES.txt`)
