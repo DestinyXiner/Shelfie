@@ -80,7 +80,7 @@ service cloud.firestore {
         // Only the admin marks photos as exported.
         allow update: if isAdmin();
         // Helpers may delete their own photos until the admin has exported them.
-        // The admin's phone deletes exported photos 60 days after export.
+        // The admin's phone deletes exported photos 30 days after export.
         allow delete: if isAdmin() || (owns(acc) && resource.data.adminExportedAt == null);
       }
 

@@ -65,6 +65,9 @@ On the **Team** tab, tap **Add helper**. Enter a name, the number of phones (2 f
 
 ## Everyday use
 
+- **Team tab:**
+  - **Switch an account off**: its phones stop working at once, and its visits are kept. Switched-off helpers are tucked under **Show switched-off** at the bottom of the list.
+  - **Delete this helper**: removes the helper for good, with their visits, photos, export history, scanned ranges, phones and join link. It only works once all their visits have been exported, and it needs an internet connection. Exported ZIPs are not affected.
 - **Taking photos:** type the store number first (it goes on the photo), then tap **Take photo**. Tap a photo to see it full size. Tap × to remove it.
   - **Caption:** type in the box beside the photo, or tap a quick pick. Tapping the chosen quick pick again clears it.
   - The caption is stamped on the photo as soon as you finish typing, and again on Save if it changed.
@@ -93,13 +96,14 @@ On the **Team** tab, tap **Add helper**. Enter a name, the number of phones (2 f
 
 Photos are stored in the Firestore database itself, so no credit card is needed. Each photo is shrunk to 1280 pixels on its long side, usually 100–300 KB.
 
-- **60 days after export, visits and their photos are deleted** from the database. The admin's phone does this about once a day, shortly after you open Shelfie.
-  - The export history older than 60 days is cleared at the same time, so **Share again** only covers the last 60 days.
+- **Photos are deleted 30 days after export.** The admin's phone does this about once a day, shortly after you open Shelfie.
+  - From then on, the visit shows its photos as "Cleared after export", and in **Share again** files the photo names end in "(cleared)".
+- **Visits are deleted 60 days after export.** The export history older than 60 days goes at the same time, so **Share again** only covers the last 60 days.
   - Visits and photos that were never exported are never deleted.
 - **Scanned serial ranges are cleared with their visit,** 60 days after export. Until then, a range scanned again by anyone on the team is caught by the duplicate warning. After that it isn't.
-- **Free limit:** 1 GiB of storage. At 600 visits a month with 1–2 photos each, expect roughly 0.3–0.5 GiB at the busiest point.
+- **Free limit:** 1 GiB of storage. At 600 visits a month with 1–2 photos each, expect roughly 0.2–0.4 GiB at the busiest point.
 - **Checking usage:** see **Databases & Storage › Firestore › Usage** in the Firebase console.
-- **Keep the ZIPs.** After 60 days they are the only copy of the visits and photos.
+- **Keep the ZIPs.** After 30 days they are the only copy of the photos, and after 60 days of the visits too.
 
 ## If something doesn't work
 
@@ -111,7 +115,7 @@ Photos are stored in the Firestore database itself, so no credit card is needed.
 
 ## Updating the app later
 
-Upload the changed files. Then, in `sw.js`, change the `VERSION` line (for example `shelfie-v1.2.2`). `config.js` is always fetched fresh. If `firestore.rules` changed, paste it into Firebase and click **Publish** too.
+Upload the changed files. Then, in `sw.js`, change the `VERSION` line (for example `shelfie-v1.3.1`). `config.js` is always fetched fresh. If `firestore.rules` changed, paste it into Firebase and click **Publish** too.
 
 ## Files
 
