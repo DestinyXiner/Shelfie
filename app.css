@@ -60,6 +60,8 @@ button{cursor:pointer;touch-action:manipulation}
 .btn:active:not(:disabled){filter:brightness(.94)}
 .link{background:none;border:0;color:var(--muted);text-decoration:underline;padding:10px 6px;font-size:15px;min-height:44px}
 .link.offtoggle{display:block;margin:2px auto 12px}
+.cxdates{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px}
+.cxdates input{width:100%}
 .link.dangerlink{display:block;margin:10px auto 0;color:var(--bad);font-weight:600}
 .row{display:flex;flex-wrap:wrap;gap:10px}
 .row>.btn{flex:1 1 auto}

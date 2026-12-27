@@ -6,6 +6,7 @@ rules_version = '2';
 // How it works: each phone signs in on its own. A phone belongs to an account once it has
 // a document in /devices/{its id}. It gets one by using a join code (or, only once ever,
 // by setting up the database and becoming the admin).
+// Clients can see every visit and template but change nothing.
 // Helpers can only reach their own account's visits and photos, and the templates assigned to them.
 // Only the admin exports. The admin account can reach everything.
 
@@ -20,7 +21,10 @@ service cloud.firestore {
     function myAcc() { return get(devPath()).data.accountId; }
     function active() { return isMember() && get(accPath(myAcc())).data.active == true; }
     function isAdmin() { return active() && get(accPath(myAcc())).data.role == 'admin'; }
-    function owns(acc) { return active() && myAcc() == acc; }
+    // A client sees everything and changes nothing.
+    function isClient() { return active() && get(accPath(myAcc())).data.role == 'client'; }
+    function isWorker() { return active() && get(accPath(myAcc())).data.role != 'client'; }
+    function owns(acc) { return isWorker() && myAcc() == acc; }
     // The very first setup: allowed once, in the same write that creates /config/setup.
     function claiming() {
       return signedIn() && !exists(setupPath())
@@ -31,6 +35,12 @@ service cloud.firestore {
       allow get: if signedIn();
       allow create: if claiming();
       allow update, delete: if false;
+    }
+
+    // Names only (no join codes), kept up to date by the admin's phone, for clients.
+    match /config/people {
+      allow get: if active();
+      allow write: if isAdmin();
     }
 
     match /accounts/{acc} {
@@ -51,7 +61,7 @@ service cloud.firestore {
       allow delete: if isAdmin() && acc != 'admin';
 
       match /visits/{visit} {
-        allow read: if isAdmin() || owns(acc);
+        allow read: if isAdmin() || owns(acc) || isClient();
         allow create: if isAdmin()
           || (owns(acc)
               && request.resource.data.accountId == acc
@@ -73,7 +83,7 @@ service cloud.firestore {
 
       // Proof-of-visit photos: one small stamped JPEG per document (Firestore's limit is 1 MB).
       match /photos/{photo} {
-        allow read: if isAdmin() || owns(acc);
+        allow read: if isAdmin() || owns(acc) || isClient();
         allow create: if (isAdmin() || (owns(acc) && request.resource.data.adminExportedAt == null))
           && request.resource.data.data is bytes
           && request.resource.data.data.size() <= 950000;
@@ -113,8 +123,8 @@ service cloud.firestore {
     }
 
     match /templates/{t} {
-      allow get: if isAdmin() || (active() && t in get(accPath(myAcc())).data.templateIds);
-      allow list: if isAdmin();
+      allow get: if isAdmin() || isClient() || (active() && t in get(accPath(myAcc())).data.templateIds);
+      allow list: if isAdmin() || isClient();
       allow write: if isAdmin();
     }
 
@@ -122,9 +132,9 @@ service cloud.firestore {
     // A visit's ranges are deleted with the visit (60 days after export).
     match /serials/{s} {
       allow read: if active();
-      allow create: if isAdmin() || (active() && request.resource.data.a == myAcc());
+      allow create: if isAdmin() || (isWorker() && request.resource.data.a == myAcc());
       allow update: if isAdmin();
-      allow delete: if isAdmin() || (active() && resource.data.a == myAcc());
+      allow delete: if isAdmin() || (isWorker() && resource.data.a == myAcc());
     }
   }
 }
