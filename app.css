@@ -89,7 +89,7 @@ button{cursor:pointer;touch-action:manipulation}
 .small{font-size:14px}
 .banner{display:flex;align-items:center;gap:12px;justify-content:space-between;background:var(--soft);border-left:4px solid var(--accent);border-radius:12px;padding:10px 12px;margin:0 0 14px}
 .banner p{margin:0;font-size:15px}
-.banner .btn{min-height:42px;padding:0 14px}
+.banner .btn{min-height:42px;padding:0 14px;white-space:nowrap;flex:none;display:inline-flex;align-items:center;text-decoration:none}
 .x{background:none;border:0;color:var(--muted);width:40px;height:40px;font-size:22px;line-height:1;flex:none}
 
 /* export */

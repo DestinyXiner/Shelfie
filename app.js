@@ -3,7 +3,7 @@
    so it works without signal and sends its changes when the connection is back. */
 'use strict';
 
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.5.1';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -285,6 +285,9 @@ VIEWS.visits = () => {
     const tf = dt.fields.find(f => f.type === 'text');
     const name = tf && draft.values[tf.id] ? draft.values[tf.id] : 'no store yet';
     banners += `<div class="banner"><p><b>Unsaved visit</b> · ${esc(name)}</p><button type="button" class="btn pink" data-act="resume">Continue</button></div>`;
+  }
+  if (isAdmin() && S.noIndex) {
+    banners += `<div class="banner"><p><b>One-time setup:</b> create a database index so phones load about half as much. In Firebase, tap <b>Save</b>; it is ready after a few minutes. Then close and reopen Shelfie.</p><a class="btn pink" href="${esc(S.noIndex)}" target="_blank" rel="noopener">Create index</a></div>`;
   }
   if (isAdmin() && S.oldCount) {
     banners += `<div class="banner"><p><b>${plural(S.oldCount, 'visit')} from the earlier version</b> are still only on this phone.</p><button type="button" class="btn pink" data-act="import-old">Move them in</button></div>`;
@@ -2677,7 +2680,14 @@ function listenVisits(acc) {
   const coll = `accounts/${acc}/visits`;
   const take = key => docs => { VQ[key] = docs.map(d => Object.assign({}, d.data, { id: d.id, accountId: acc, pending: !!d.pending })); mergeVisits(); };
   listen(`v:${acc}:recent`, () => Cloud.listenQuery(coll, [['createdAt', '>=', cutoff]], take(`v:${acc}:recent`), onListenError));
-  listen(`v:${acc}:new`, () => Cloud.listenQuery(coll, [['adminExportedAt', '==', null]], take(`v:${acc}:new`), onListenError));
+  // Visits still waiting for the admin's export but older than the list above (normally none).
+  // Recent waiting visits are already in that list, so they aren't read twice. This needs a
+  // database index; until it exists, load every waiting visit as before.
+  const oldKey = `v:${acc}:new`, all = () => listen(oldKey, () => Cloud.listenQuery(coll, [['adminExportedAt', '==', null]], take(oldKey), onListenError));
+  if (S.noIndex) all();
+  else listen(oldKey, () => Cloud.listenQuery(coll, [['adminExportedAt', '==', null], ['createdAt', '<', cutoff]], take(oldKey), err => {
+    if (err && err.code === 'failed-precondition') { indexMissing(err); all(); } else onListenError(err);
+  }));
   if (!isAdmin()) return; // only the admin exports
   listen(`x:${acc}`, () => Cloud.listenQuery(`accounts/${acc}/exports`, [['by', '==', 'admin']], docs => {
     EXQ[acc] = docs.map(d => Object.assign({}, d.data, { id: d.id, accountId: acc }));
@@ -2686,6 +2696,15 @@ function listenVisits(acc) {
   }, onListenError));
 }
 
+// The database index for the waiting-visits list doesn't exist yet: remember it (the admin gets a
+// button that opens Firebase with the index filled in).
+function indexMissing(err) {
+  if (S.noIndex) return;
+  const m = String((err && err.message) || '').match(/https:\/\/console\.firebase\.google\.com\S+/);
+  const cfg = window.OMNI_FIREBASE_CONFIG || {};
+  S.noIndex = m ? m[0].replace(/[).,]+$/, '') : `https://console.firebase.google.com/project/${cfg.projectId || ''}/firestore/indexes`;
+  scheduleRender();
+}
 function unlistenVisits(acc) {
   ['recent', 'new'].forEach(k => { stop(`v:${acc}:${k}`); delete VQ[`v:${acc}:${k}`]; });
   stop(`x:${acc}`); delete EXQ[acc];
