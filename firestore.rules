@@ -37,6 +37,21 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
+    // Client exports: a count per client account and Singapore day (midnight to midnight).
+    // A client may add 1 at a time, up to 5 a day. The admin has no limit and no count.
+    function sgDay() { return math.floor((request.time.toMillis() + 28800000) / 86400000); }
+    match /usage/{acc} {
+      allow get: if isAdmin() || (isClient() && myAcc() == acc);
+      allow create, update: if isClient() && myAcc() == acc
+        && request.resource.data.keys().hasOnly(['day', 'count', 'at'])
+        && request.resource.data.day == sgDay()
+        && request.resource.data.count is int
+        && request.resource.data.count <= 5
+        && (((resource == null || resource.data.day != sgDay()) && request.resource.data.count == 1)
+            || (resource != null && resource.data.day == sgDay() && request.resource.data.count == resource.data.count + 1));
+      allow delete: if isAdmin();
+    }
+
     // Names only (no join codes), kept up to date by the admin's phone, for clients.
     match /config/people {
       allow get: if active();
@@ -90,7 +105,7 @@ service cloud.firestore {
         // Only the admin marks photos as exported.
         allow update: if isAdmin();
         // Helpers may delete their own photos until the admin has exported them.
-        // The admin's phone deletes exported photos 30 days after export.
+        // The admin's phone deletes exported visits and photos 30 days after export.
         allow delete: if isAdmin() || (owns(acc) && resource.data.adminExportedAt == null);
       }
 
@@ -129,7 +144,7 @@ service cloud.firestore {
     }
 
     // Index of scanned serial ranges, so a range scanned by anyone on the team is caught.
-    // A visit's ranges are deleted with the visit (60 days after export).
+    // A visit's ranges are deleted with the visit (30 days after export).
     match /serials/{s} {
       allow read: if active();
       allow create: if isAdmin() || (isWorker() && request.resource.data.a == myAcc());

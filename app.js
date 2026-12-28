@@ -3,7 +3,7 @@
    so it works without signal and sends its changes when the connection is back. */
 'use strict';
 
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.5.0';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -422,7 +422,8 @@ function exportViewClient() {
         <label class="fld"><span class="lab">To</span><input type="date" id="cxTo" value="${esc(c.to)}"></label></div>
       <p class="err" id="cxErr"></p>
       <button type="button" class="btn pink wide" data-act="client-export">Export</button>
-      <p class="muted small" style="margin-top:12px">One ZIP with visit-details.xlsx (a NAME column shows whose visit it is) and a photos folder. Photos are kept until 30 days after your admin’s export, visits until 60 days.</p></div>`);
+      <p class="muted small" id="cxLeft" style="text-align:center;margin-top:8px">${S.cxUsed != null ? `${Math.max(0, CLIENT_DAILY - S.cxUsed)} of ${CLIENT_DAILY} exports left today` : `Up to ${CLIENT_DAILY} exports a day`}</p>
+      <p class="muted small" style="margin-top:12px">One Excel file. A NAME column shows whose visit it is, and photos are listed by file name (open them in the app). Visits and photos are kept until 30 days after your admin’s export.</p></div>`);
 }
 function readCX() {
   const c = cxState(), g = id => $('#' + id);
@@ -434,6 +435,14 @@ function readCX() {
   if (g('cxF')) g('cxF').disabled = c.earliest;
   return c;
 }
+// Up to 5 client exports a day per client account (all its phones together). The database rules
+// keep the count; a Singapore day runs midnight to midnight.
+const CLIENT_DAILY = 5;
+const sgDay = () => Math.floor((Date.now() + 8 * 3600e3) / 864e5);
+async function exportsToday() {
+  const u = await withTimeout(Cloud.getFromServer(`usage/${myAcc()}`), 15000); // must be online
+  return u && u.day === sgDay() ? u.count || 0 : 0;
+}
 const dayStart = k => { const [y, m, d] = String(k).split('-').map(Number); return new Date(y, m - 1, d).getTime(); };
 async function clientExport() {
   const c = readCX(), t = tpl(c.tid), err = $('#cxErr');
@@ -442,10 +451,12 @@ async function clientExport() {
   const fromMs = c.earliest ? null : dayStart(c.from), toMs = dayStart(c.to) + 864e5 - 1;
   if (fromMs != null && fromMs > toMs) { if (err) err.textContent = 'The start date is after the end date.'; return; }
   const accs = S.accounts.filter(a => a.role !== 'client' && (c.acc === 'all' || a.id === c.acc));
+  let used;
+  try { used = await exportsToday(); } catch (e) { toast('Exporting needs an internet connection. Please try again.'); return; }
+  if (used >= CLIENT_DAILY) { await modal({ title: 'Daily limit reached', html: `<p>This account has used today’s ${CLIENT_DAILY} exports. You can export again from midnight.</p>` }); return; }
   toast('Collecting visits…', { ms: 60000 });
   const rows = [];
   try {
-    await withTimeout(Cloud.getFromServer('config/people'), 15000); // must be online: this phone only holds recent visits
     for (const a of accs) {
       const filters = [];
       if (fromMs != null) filters.push(['createdAt', '>=', fromMs - 2 * 864e5]); // a little margin: a visit's time can be edited
@@ -458,12 +469,18 @@ async function clientExport() {
       });
     }
   } catch (e) { toast('Exporting needs an internet connection. Please try again.'); return; }
-  if (!rows.length) { toast('No visits for those choices'); return; }
+  if (!rows.length) { toast('No visits for those choices. This didn’t count as an export.'); return; }
+  try { // count it (the rules refuse a 6th)
+    await withTimeout(commit([{ op: 'set', path: `usage/${myAcc()}`, data: { day: sgDay(), count: used + 1, at: Date.now() } }], 'Could not count the export'), 15000);
+  } catch (e) { await modal({ title: 'Daily limit reached', html: `<p>This account has used today’s ${CLIENT_DAILY} exports. You can export again from midnight.</p>` }); return; }
+  S.cxUsed = used + 1;
   const first = dayKey(Math.min(...rows.map(e => whenOf(t, e))));
   const base = `Shelfie_${c.acc === 'all' ? 'All' : safeName(accName(c.acc))}_${c.earliest ? first : c.from}_to_${c.to}`;
   let file, extra;
-  try { const z = await withTimeout(buildZip(t, rows, base + '.zip', { nameCol: true }), 180000); file = z.file; extra = ` · ${plural(z.photoCount, 'photo')}`; } catch (e) { toast('Could not make the file. Check the internet connection and try again.'); return; }
+  try { const z = await withTimeout(buildZip(t, rows, base + '.xlsx', { nameCol: true, namesOnly: true }), 60000); file = z.file; extra = ''; } catch (e) { toast('Could not make the file. Check the internet connection and try again.'); return; }
   toast(`${plural(rows.length, 'visit')} ready`, { ms: 1500 });
+  const left = $('#cxLeft');
+  if (left) left.textContent = `${Math.max(0, CLIENT_DAILY - S.cxUsed)} of ${CLIENT_DAILY} exports left today`;
   await modal({ title: 'File ready', html: `<p>${esc(file.name)}</p><p class="muted small">${plural(rows.length, 'visit')}${extra}</p>`, buttons: [{ id: 'cancel', label: 'Close' }, { id: 'ok', label: 'Share', primary: true }],
     validate: id => { if (id === 'ok') shareFiles([file]); return true; } });
 }
@@ -474,7 +491,7 @@ function exportHistory(list) {
     const t = tpl(x.templateId);
     const who = isAdmin() ? `${accName(x.accountId)} · ` : '';
     return `<li><div><b>${esc(fmtDT(x.at))} · ${plural(x.count, 'visit')}</b><span>${esc(who)}${esc(x.fileName)}${t && !isAdmin() && S.templates.length > 1 ? ' · ' + esc(t.name) : ''}</span></div><button type="button" class="btn ghost" data-act="reshare" data-id="${esc(x.id)}">Share again</button></li>`;
-  }).join('')}</ul><p class="muted small">“Share again” rebuilds the same visits as they are now. It doesn't change what counts as new. Photos are cleared 30 days after export, visits after 60 days.</p>`;
+  }).join('')}</ul><p class="muted small">“Share again” rebuilds the same visits as they are now. It doesn't change what counts as new. Visits and their photos are cleared 30 days after export.</p>`;
 }
 
 VIEWS.templates = () => {
@@ -1267,6 +1284,7 @@ async function buildZip(t, entries, zipName, opts) {
         if (!p) { row.push(null); continue; }
         k++;
         const name = `${base}${k > 1 ? '_' + k : ''}.jpg`;
+        if (opts && opts.namesOnly) { row.push({ s: name }); continue; } // client export: plain file name, no photo download
         const u8 = await photoBytes(e.accountId, p.id);
         if (u8) { files.push({ name: 'photos/' + name, data: u8 }); photoIds.push({ acc: e.accountId, id: p.id, visit: e.id }); row.push({ s: name, link: 'photos/' + name }); }
         else row.push({ s: `${name} (cleared)` });
@@ -1277,13 +1295,13 @@ async function buildZip(t, entries, zipName, opts) {
     rows.push(row);
   }
   const xlsx = XLSXLite.build({ sheetName: XLSXLite.safeSheetName(t.sheetName || t.name), headers, rows });
+  if (opts && opts.namesOnly) return { file: new File([xlsx], zipName, { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), photoIds: [], photoCount: 0 };
   const zip = XLSXLite.zip([{ name: 'visit-details.xlsx', data: xlsx }].concat(files));
   return { file: new File([zip], zipName, { type: 'application/zip' }), photoIds, photoCount: files.length };
 }
-// Admin, about once a day: deletes photos exported more than 30 days ago, and visits exported more
-// than 60 days ago together with their scanned serial ranges (used by the duplicate check) and
-// that old export history.
-const KEEP_DAYS = 60, PHOTO_DAYS = 30;
+// Admin, about once a day: deletes visits exported more than 30 days ago, together with their photos,
+// their scanned serial ranges (used by the duplicate check) and that old export history.
+const KEEP_DAYS = 30, PHOTO_DAYS = 30;
 async function cleanupExported() {
   if (!isAdmin() || Date.now() - LS.get('lastCleanup', 0) < 864e5) return;
   LS.set('lastCleanup', Date.now());
