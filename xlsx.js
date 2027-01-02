@@ -20,7 +20,8 @@
     return (c ^ 0xFFFFFFFF) >>> 0;
   }
 
-  function zip(files) {
+  // the pieces of the ZIP in order, so that a large one never has to be copied into one block
+  function zipParts(files) {
     const now = new Date();
     const dt = ((now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1)) & 0xFFFF;
     const dd = (((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate()) & 0xFFFF;
@@ -46,7 +47,10 @@
     const e = new DataView(new ArrayBuffer(22));
     e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true);
     e.setUint32(12, csize, true); e.setUint32(16, off, true);
-    const all = parts.concat(central, [new Uint8Array(e.buffer)]);
+    return parts.concat(central, [new Uint8Array(e.buffer)]);
+  }
+  function zip(files) {
+    const all = zipParts(files);
     const out = new Uint8Array(all.reduce((s, a) => s + a.length, 0));
     let p = 0;
     for (const a of all) { out.set(a, p); p += a.length; }
@@ -135,5 +139,5 @@
     ].concat(links.length ? [{ name: 'xl/worksheets/_rels/sheet1.xml.rels', data: enc.encode(sheetRels) }] : []));
   }
 
-  g.XLSXLite = { build, safeSheetName, zip };
+  g.XLSXLite = { build, safeSheetName, zip, zipParts };
 })(typeof window !== 'undefined' ? window : globalThis);
