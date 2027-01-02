@@ -92,7 +92,21 @@ button{cursor:pointer;touch-action:manipulation}
 .banner .btn{min-height:42px;padding:0 14px;white-space:nowrap;flex:none;display:inline-flex;align-items:center;text-decoration:none}
 .x{background:none;border:0;color:var(--muted);width:40px;height:40px;font-size:22px;line-height:1;flex:none}
 
+.vrow{border-bottom:1px solid var(--line);padding-bottom:10px}
+.vrow:last-of-type{border-bottom:0}
+.vrow .tgl{border-bottom:0;padding-bottom:8px}
+.vrow .btn{min-height:40px;padding:0 14px;font-size:14px}
+.vf{display:flex;align-items:flex-start;gap:12px;padding:9px 0;cursor:pointer}
+.vf input{flex:none;width:22px;height:22px;margin:0;accent-color:var(--accent-ink)}
+.vf small{display:block;color:var(--muted);font-size:13px}
+#vfList .sec{margin:14px 0 2px}
+#vfList .link{width:auto;padding:6px 12px 6px 0}
 /* export */
+.pchips{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}
+.pchip{min-height:40px;padding:6px 13px;border-radius:999px;border:1.5px solid var(--line);background:var(--soft);font-size:14px;font-weight:600;line-height:1.2}
+.pchip.on{background:var(--accent);border-color:var(--accent);color:var(--navy)}
+.tag.sent{color:var(--ok)}
+.card.late{border-left:4px solid var(--warn)}
 .exphead{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
 .big{font-size:44px;font-weight:700;line-height:1;text-align:right}
 .big small{display:block;font-size:13px;color:var(--muted);font-weight:600;margin-top:4px}

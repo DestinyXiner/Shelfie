@@ -3,7 +3,7 @@
    so it works without signal and sends its changes when the connection is back. */
 'use strict';
 
-const APP_VERSION = '1.5.1';
+const APP_VERSION = '1.9.0';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -86,7 +86,7 @@ const RULES = {
 };
 
 /* ---------------- state ---------------- */
-const S = { templates: [], entries: [], exports: [], accounts: [], devices: [], me: null, uid: null, started: false, meta: {}, view: 'visits', search: '', limit: 150, person: 'all', oldCount: 0 };
+const S = { templates: [], entries: [], exports: [], bills: [], cv: null, cvDone: new Map(), accounts: [], devices: [], me: null, uid: null, started: false, meta: {}, view: 'visits', search: '', limit: 150, person: 'all', oldCount: 0 };
 const setMeta = (key, value) => { S.meta[key] = value; LS.set(key, value); return Promise.resolve(); };
 const settings = () => Object.assign({ sound: true, vibrate: true }, S.meta.settings || {});
 const hideDone = () => !isClient() && !!settings().hideDone; // per phone: hide visits already exported/collected
@@ -105,6 +105,8 @@ const myAcc = () => (S.me ? S.me.accountId : null);
 const isClient = () => !!(S.me && S.me.role === 'client');
 const seesAll = () => isAdmin() || isClient();
 const exportedAt = e => e.adminExportedAt || null; // only the admin exports in Shelfie
+// Once a visit has been exported or billed, nobody can change it.
+const isLocked = e => !!(e && (e.adminExportedAt || e.billedAt));
 const accName = id => { const a = S.accounts.find(x => x.id === id); return a ? a.name : (id === 'admin' ? 'Admin' : 'Helper'); };
 const visibleEntries = tid => entriesOf(tid).filter(e => !seesAll() || S.person === 'all' || e.accountId === S.person);
 const visitPath = e => `accounts/${e.accountId}/visits/${e.id}`;
@@ -289,6 +291,7 @@ VIEWS.visits = () => {
   if (isAdmin() && S.noIndex) {
     banners += `<div class="banner"><p><b>One-time setup:</b> create a database index so phones load about half as much. In Firebase, tap <b>Save</b>; it is ready after a few minutes. Then close and reopen Shelfie.</p><a class="btn pink" href="${esc(S.noIndex)}" target="_blank" rel="noopener">Create index</a></div>`;
   }
+  if (isAdmin()) banners += rulesBanner() + billBanner();
   if (isAdmin() && S.oldCount) {
     banners += `<div class="banner"><p><b>${plural(S.oldCount, 'visit')} from the earlier version</b> are still only on this phone.</p><button type="button" class="btn pink" data-act="import-old">Move them in</button></div>`;
   }
@@ -364,7 +367,8 @@ function renderVisitList() {
     if (k !== cur) { cur = k; html += `<h3 class="day">${esc(dayLabel(k))}</h3>`; }
     const job = dd ? e.values[dd.id] : '';
     const x = exportedAt(e);
-    const tag = e.pending ? '<span class="tag wait">Waiting to send</span>' : x ? `<span class="tag done">${isAdmin() ? 'Exported' : 'Collected'}</span>` : e.reExport ? `<span class="tag new">Edited · ${isAdmin() ? 'will export again' : 'admin collects again'}</span>` : '<span class="tag new">New</span>';
+    const tag = e.pending ? '<span class="tag wait">Waiting to send</span>' : x ? `<span class="tag done">${isAdmin() ? `Exported${e.billedAt ? (skipWhy(e) ? ' · Left out of bill' : ' · Billed') : ''}` : 'Collected'}</span>`
+      : isAdmin() && e.billedAt ? `<span class="tag new">New · ${skipWhy(e) ? 'Left out of bill' : 'Billed'}</span>` : e.reExport ? `<span class="tag new">Edited · ${isAdmin() ? 'will export again' : 'admin collects again'}</span>` : '<span class="tag new">New</span>';
     const who = showWho ? `<span class="who">${esc(accName(e.accountId))}</span>` : '';
     html += `<button type="button" class="visit" data-act="edit" data-id="${esc(e.id)}"><span class="st">${esc(entryTitle(t, e))}${job ? `<span class="pill">${esc(job)}</span>` : ''}</span><span class="tm">${fmtTime(when)}</span><span class="sm">${who}${esc(entrySummary(t, e))}</span><span class="tg">${isClient() ? '' : tag}</span></button>`;
   }
@@ -374,35 +378,450 @@ function renderVisitList() {
 }
 
 VIEWS.export = () => (isClient() ? exportViewClient() : exportViewAdmin()); // helpers have no Export tab
-function adminGroups() {
-  const out = [];
-  for (const a of S.accounts.filter(x => x.role !== 'client')) {
+/* ---------------- payment and billing ---------------- */
+// Two separate exports. Payment: visits not collected yet, one file per person, marked as exported.
+// Billing: everyone's visits dated in a period, one sheet, marked as billed once the admin has checked
+// the file. A visit is deleted 30 days after it has both marks; until then it is always kept.
+const dayEnd = k => { const [y, m, d] = String(k).split('-').map(Number); return new Date(y, m - 1, d + 1).getTime() - 1; };
+function monthSpan(back) {
+  const d = new Date();
+  return { from: dayKey(new Date(d.getFullYear(), d.getMonth() - back, 1).getTime()), to: dayKey(new Date(d.getFullYear(), d.getMonth() - back + 1, 0).getTime()) };
+}
+const monthOf = key => { const [y, m] = key.split('-').map(Number); return { from: `${y}-${pad(m)}-01`, to: dayKey(new Date(y, m, 0).getTime()) }; };
+const fmtKey = k => { const [y, m, d] = k.split('-').map(Number); return `${d} ${MON[m - 1]} ${y}`; };
+function spanLabel(from, to) {
+  const mo = monthOf(from);
+  return mo.from === from && mo.to === to ? `${MON[Number(from.slice(5, 7)) - 1]} ${from.slice(0, 4)}` : from === to ? fmtKey(from) : `${fmtKey(from)} to ${fmtKey(to)}`;
+}
+const people = () => S.accounts.filter(a => a.role !== 'client');
+
+// Every phone that records visits, and when it last had nothing left to send.
+function phonesCard(upTo) {
+  const today = dayKey(Date.now()), need = upTo && upTo < today ? upTo : today;
+  const list = S.devices.map(d => ({ d, a: S.accounts.find(x => x.id === d.accountId) })).filter(x => x.a && x.a.role !== 'client' && x.a.active !== false)
+    .sort((p, q) => accSort(p.a, q.a) || (q.d.sentAt || 0) - (p.d.sentAt || 0));
+  const good = x => !!x.d.sentAt && dayKey(x.d.sentAt) >= need;
+  const n = list.filter(good).length;
+  return `<div class="card" id="phones"><h2>Phones</h2><p class="muted small">${n === list.length ? 'Every phone' : `${n} of ${plural(list.length, 'phone')}`} sent everything ${need === today ? 'today' : `on or after ${esc(fmtKey(need))}`}. Check that each time is after that person’s last visit.</p>
+    <ul class="hist">${list.map(x => `<li><div><b>${esc(x.a.name)} · ${esc(x.d.name || 'Phone')}${x.d.id === S.uid ? ' (this one)' : ''}</b><span>${x.d.sentAt ? `All sent ${esc(fmtDT(x.d.sentAt))}` : 'Hasn’t reported yet'}</span></div><span class="tag ${good(x) ? 'sent' : 'wait'}">${good(x) ? '✓ Sent' : 'Ask to open app'}</span></li>`).join('')}</ul></div>`;
+}
+// Tells the admin that this phone has sent everything. A phone sends its changes in the order they
+// were made, so when this note arrives, every visit saved before it has arrived too.
+const SENT = { busy: false, again: false, last: 0 };
+async function reportSent(gap) {
+  if (!S.me || !S.started || isClient() || !navigator.onLine) return;
+  if (SENT.busy) { SENT.again = true; return; }
+  if (Date.now() - SENT.last < (gap || 0)) return;
+  SENT.busy = true;
+  const at = Date.now();
+  try { await Cloud.batch([{ op: 'update', path: `devices/${S.uid}`, data: { sentAt: at } }]); SENT.last = at; } catch (e) { /* reported again next time */ }
+  SENT.busy = false;
+  if (SENT.again) { SENT.again = false; reportSent(0); }
+}
+
+const rulesBanner = () => (S.rulesOld && (S.rulesOld.bills || S.rulesOld.cv) ? '<div class="banner"><p><b>Publish the new database rules.</b> Billing and client accounts can’t work properly until you do: Firebase › Firestore › Rules, paste <b>firestore.rules</b> from this version, then tap Publish.</p></div>' : '');
+
+// Visits paid for but not billed yet can be older than the list on this phone, so they are looked up
+// about once a day (and when Billing opens).
+async function refreshUnbilled(maxAge) {
+  if (!isAdmin() || S.unbilledBusy || !S.accounts.length || !S.templates.length) return;
+  if (!S.oldUnbilled) S.oldUnbilled = LS.get('oldUnbilled', []);
+  if (!S.billsLoaded) return;
+  if (Date.now() - LS.get('unbilledAt', 0) < maxAge && !S.oldUnbilled.some(u => u.sk === undefined)) return;
+  S.unbilledBusy = true;
+  try {
+    await flagUnbilled();
+    const out = [];
+    for (const a of people()) {
+      for (const d of await withTimeout(Cloud.queryLive(`accounts/${a.id}/visits`, [['unbilled', '==', true]]), 30000)) {
+        const t = tpl(d.data.templateId);
+        if (d.data.billedAt || !t) continue;
+        out.push({ id: d.id, accountId: a.id, when: whenOf(t, d.data), title: entryTitle(t, d.data), sk: !!skipWhy(d.data, t) });
+      }
+    }
+    S.oldUnbilled = out;
+    LS.set('oldUnbilled', out);
+    LS.set('unbilledAt', Date.now());
+    scheduleRender();
+  } catch (e) { /* offline: tried again next time */ }
+  S.unbilledBusy = false;
+}
+// Once: visits exported before billing existed are marked as waiting to be billed.
+async function flagUnbilled() {
+  if (LS.get('unbilledFlagged', false)) return;
+  for (const a of people()) {
+    const ops = (await withTimeout(Cloud.queryLive(`accounts/${a.id}/visits`, [['adminExportedAt', '>', 0]]), 30000))
+      .filter(d => !d.data.billedAt && d.data.unbilled !== true).map(d => ({ op: 'update', path: `accounts/${a.id}/visits/${d.id}`, data: { unbilled: true } }));
+    for (let i = 0; i < ops.length; i += 450) await withTimeout(Cloud.batch(ops.slice(i, i + 450)), 60000);
+  }
+  LS.set('unbilledFlagged', true);
+}
+// What still has to be billed: visits dated in a period already billed (late), and past months.
+function billGaps() {
+  const out = { late: [], months: [] };
+  if (!isAdmin() || !S.billsLoaded) return out;
+  const here = new Map(S.entries.map(e => [e.id, e])), names = new Set(people().map(a => a.id)), list = [];
+  S.entries.forEach(e => { const t = tpl(e.templateId); if (t && !e.billedAt && !skipWhy(e, t)) list.push({ id: e.id, accountId: e.accountId, when: whenOf(t, e), title: entryTitle(t, e) }); });
+  (S.oldUnbilled || []).forEach(u => { if (!here.has(u.id) && names.has(u.accountId) && !u.sk) list.push(u); });
+  const bills = S.bills.filter(b => !b.late), thisMonth = dayKey(Date.now()).slice(0, 7), months = {};
+  list.forEach(u => {
+    const k = dayKey(u.when), b = bills.find(x => k >= x.from && k <= x.to);
+    if (b) { out.late.push(Object.assign({ bill: b }, u)); return; }
+    const mo = k.slice(0, 7);
+    if (mo >= thisMonth) return;
+    const m = months[mo] || (months[mo] = { key: mo, n: 0, first: k });
+    m.n++;
+    if (k < m.first) m.first = k;
+  });
+  out.late.sort((a, b) => a.when - b.when);
+  out.months = Object.values(months).sort((a, b) => (a.key < b.key ? -1 : 1)).map(m => {
+    const mo = monthOf(m.key + '-01'), part = bills.some(b => b.from <= mo.to && b.to >= mo.from);
+    return { n: m.n, from: part ? m.first : mo.from, to: mo.to };
+  });
+  return out;
+}
+function billBanner() {
+  const g = billGaps();
+  if (g.late.length) {
+    const spans = [...new Set(g.late.map(u => spanLabel(u.bill.from, u.bill.to)))];
+    return `<div class="banner"><p><b>${plural(g.late.length, 'late visit')}</b> ${g.late.length === 1 ? 'isn’t' : 'aren’t'} in the bill you made for ${esc(spans.join(', '))}.</p><button type="button" class="btn pink" data-act="go-bill">See</button></div>`;
+  }
+  if (g.months.length && new Date().getDate() >= 5) return `<div class="banner"><p><b>Not billed yet:</b> ${esc(g.months.map(m => spanLabel(m.from, m.to)).join(', '))}.</p><button type="button" class="btn pink" data-act="go-bill">Bill</button></div>`;
+  return '';
+}
+
+/* ----- payment ----- */
+function adminGroups(upTo) {
+  const end = upTo ? dayEnd(upTo) : Infinity, out = [];
+  for (const a of people()) {
     for (const t of S.templates) {
-      const fresh = S.entries.filter(e => e.accountId === a.id && e.templateId === t.id && !e.adminExportedAt);
+      const fresh = S.entries.filter(e => e.accountId === a.id && e.templateId === t.id && !e.adminExportedAt && whenOf(t, e) <= end);
       if (fresh.length) out.push({ acc: a, t, fresh });
     }
   }
   return out;
 }
 function exportViewAdmin() {
-  setTop(`<h1>Export</h1><p class="sub">One ZIP per person with the visits you haven't exported yet: <b>visit-details.xlsx</b> and a <b>photos</b> folder.</p>`);
-  const groups = adminGroups();
-  const total = groups.reduce((s, g) => s + g.fresh.length, 0);
-  let html = `<div class="card"><div class="exphead"><div><h2>Everyone</h2><p class="muted small">${total ? `${plural(groups.length, 'file')} · ${plural(total, 'visit')}` : 'All caught up'}</p></div><div class="big ${total ? 'hot' : ''}">${total}<small>new</small></div></div>
-    <button type="button" class="btn pink wide" data-act="export-all" ${total ? '' : 'disabled'}>${total ? `Export all (${plural(groups.length, 'file')})` : 'Nothing new to export'}</button>
-    ${total ? '<button type="button" class="link" data-act="export-all-dl">Save files to this device instead of sharing</button>' : ''}</div>`;
-  for (const a of S.accounts.filter(x => x.role !== 'client')) {
-    const rows = S.templates.filter(t => !t.archived || groups.some(g => g.acc.id === a.id && g.t.id === t.id)).filter(t => a.role === 'admin' || (a.templateIds || []).includes(t.id) || groups.some(g => g.acc.id === a.id && g.t.id === t.id));
-    if (!rows.length) continue;
-    html += `<div class="card"><h2>${esc(a.name)}${a.role === 'admin' ? '<span class="on small" style="margin-left:6px">You</span>' : ''}</h2><ul class="hist">${rows.map(t => {
-      const g = groups.find(x => x.acc.id === a.id && x.t.id === t.id);
-      const n = g ? g.fresh.length : 0;
+  const bill = S.exTab === 'bill';
+  setTop(`<h1>Export</h1><div class="chiprow">${[['pay', 'Payment'], ['bill', 'Billing']].map(([k, n]) => `<button type="button" class="tchip tog${(k === 'bill') === bill ? ' on' : ''}" data-act="ex-tab" data-tab="${k}" aria-pressed="${(k === 'bill') === bill}">${n}</button>`).join('')}</div>
+    <p class="sub">${bill ? 'Everyone’s visits for the dates you choose, in one Excel sheet.' : 'Visits you haven’t exported yet, one file per person, all in one ZIP.'}</p>`);
+  if (bill) billView(); else payView();
+}
+function payView() {
+  const lm = monthSpan(1);
+  setMain(`${rulesBanner()}<div id="phoneBox">${phonesCard(S.payTo)}</div>
+    <div class="card"><label class="fld"><span class="lab">Include visits dated up to</span><input type="date" id="payTo" value="${esc(S.payTo || '')}"></label>
+      <div class="pchips"><button type="button" class="pchip${S.payTo ? '' : ' on'}" data-act="pay-to" data-to="">Everything</button><button type="button" class="pchip${S.payTo === lm.to ? ' on' : ''}" data-act="pay-to" data-to="${lm.to}">End of last month (${esc(fmtKey(lm.to))})</button></div>
+      <div id="payAll">${payAll()}</div></div>
+    <div id="payEach">${payEach()}</div>${exportHistory(S.exports)}`);
+}
+// Redraws the counts without touching the date box (so the phone's date picker stays open).
+function payRefresh() {
+  if (!$('#payAll')) return;
+  $('#payAll').innerHTML = payAll(); $('#payEach').innerHTML = payEach(); $('#phoneBox').innerHTML = phonesCard(S.payTo);
+  const lm = monthSpan(1);
+  $$('.pchip[data-act="pay-to"]').forEach(b => b.classList.toggle('on', b.dataset.to === (S.payTo || '') && (b.dataset.to === '' || b.dataset.to === lm.to)));
+}
+function payAll() {
+  const sum = gs => gs.reduce((s, g) => s + g.fresh.length, 0);
+  const groups = adminGroups(S.payTo), total = sum(groups), later = S.payTo ? sum(adminGroups()) - total : 0;
+  return `<div class="exphead"><div><h2>Everyone</h2><p class="muted small">${total ? `One ZIP · ${plural(groups.length, 'file')} · ${plural(total, 'visit')}` : 'Nothing to export'}</p></div><div class="big ${total ? 'hot' : ''}">${total}<small>new</small></div></div>
+    ${later ? `<p class="muted small" id="payLater">${plural(later, 'later visit')} ${later === 1 ? 'stays' : 'stay'} new for your next payment export.</p>` : ''}
+    <button type="button" class="btn pink wide" data-act="export-all" ${total ? '' : 'disabled'}>${total ? 'Export all' : 'Nothing new to export'}</button>
+    ${total ? '<button type="button" class="link" data-act="export-all-dl">Save to this device instead of sharing</button>' : ''}`;
+}
+function payEach() {
+  const groups = adminGroups(S.payTo);
+  return people().map(a => {
+    const rows = S.templates.filter(t => groups.some(g => g.acc.id === a.id && g.t.id === t.id) || (!t.archived && (a.role === 'admin' || (a.templateIds || []).includes(t.id))));
+    if (!rows.length) return '';
+    return `<div class="card"><h2>${esc(a.name)}${a.role === 'admin' ? '<span class="on small" style="margin-left:6px">You</span>' : ''}</h2><ul class="hist">${rows.map(t => {
+      const g = groups.find(x => x.acc.id === a.id && x.t.id === t.id), n = g ? g.fresh.length : 0;
       const last = S.exports.filter(x => x.accountId === a.id && x.templateId === t.id).sort((p, q) => q.at - p.at)[0];
       return `<li><div><b>${esc(t.name)} · ${n} new</b><span>${last ? `Last export ${esc(fmtDT(last.at))}` : 'Not exported yet'}</span></div><button type="button" class="btn ghost" data-act="export-one" data-acc="${esc(a.id)}" data-tid="${esc(t.id)}" ${n ? '' : 'disabled'}>Export</button></li>`;
     }).join('')}</ul></div>`;
+  }).join('');
+}
+function exportHistory(list) {
+  const rows = [], runs = {};
+  list.slice().sort((a, b) => b.at - a.at).forEach(x => {
+    if (x.run && runs[x.run]) { runs[x.run].xs.push(x); return; }
+    const r = { at: x.at, run: x.run || null, xs: [x] };
+    if (x.run) runs[x.run] = r;
+    rows.push(r);
+  });
+  if (!rows.length) return '';
+  return `<h3 class="h">Previous payment exports</h3><ul class="hist">${rows.slice(0, 30).map(r => {
+    const n = r.xs.reduce((s, x) => s + x.count, 0);
+    return `<li><div><b>${esc(fmtDT(r.at))} · ${plural(n, 'visit')}</b><span>${esc(r.run ? `${plural(r.xs.length, 'file')} · ${r.run}.zip` : `${accName(r.xs[0].accountId)} · ${r.xs[0].fileName}`)}</span></div><button type="button" class="btn ghost" data-act="${r.run ? 'reshare-run' : 'reshare'}" data-id="${esc(r.run || r.xs[0].id)}">Share again</button></li>`;
+  }).join('')}</ul><p class="muted small">“Share again” rebuilds the same visits as they are now, for 30 days. It doesn’t change what counts as new.</p>`;
+}
+const runName = stamp => `${FILE_APP}_Payment_${stamp}${S.payTo ? `_up_to_${S.payTo}` : ''}`;
+async function visitsOf(x) { // the visits in an earlier export, including ones no longer listed on this phone
+  const have = new Map(S.entries.map(e => [e.id, e])), list = [];
+  for (const id of x.visitIds) {
+    if (have.has(id)) { list.push(have.get(id)); continue; }
+    try { const d = await Cloud.get(`accounts/${x.accountId}/visits/${id}`); if (d) list.push(Object.assign({}, d, { id, accountId: x.accountId })); } catch (e) { /* skip */ }
   }
-  html += exportHistory(S.exports);
+  return list;
+}
+
+/* ----- what stays out of the bill ----- */
+// Mileage, stock entries and the like are kept and paid as usual but never go to the client. The choice
+// is shared by the admin's phones in bills/settings (a place the database rules already keep admin-only;
+// late/count/at are there so that an earlier version of the app reads it as an empty bill).
+const normal = s => String(s == null ? '' : s).trim().replace(/\s+/g, ' ').toUpperCase();
+const SKIP_JOBS = ['MILEAGE', 'ERPORCARPARK', 'STARTING BALANCE', 'INBOUND'], SKIP_STORES = ['Starting Balance', 'Inbound'];
+const skipTplByName = t => /^EXPENSES?$/.test(normal(t.name));
+const jobField = t => t.fields.find(f => f.type === 'dropdown' && (normal(f.label) === 'JOB TYPE' || f.id === 'f_job')) || null;
+const storeField = t => t.fields.find(f => f.type === 'text' && normal(f.label) === 'STORE NUMBER') || t.fields.find(f => f.type === 'text') || null;
+// A Job Type or template added after the last save follows the usual choice for its name.
+const jobOut = j => { const c = S.billSkip, k = normal(j); return c && c.seenJobs.includes(k) ? c.jobs.includes(k) : SKIP_JOBS.includes(k); };
+const tplOut = t => { const c = S.billSkip; return c && c.seenTpls.includes(t.id) ? c.tpls.includes(t.id) : skipTplByName(t); };
+const storesOut = () => (S.billSkip ? S.billSkip.stores : SKIP_STORES);
+function jobChoices() {
+  const m = new Map();
+  S.templates.filter(t => !t.archived).forEach(t => { const f = jobField(t); ((f && f.options) || []).forEach(o => { if (!m.has(normal(o))) m.set(normal(o), o); }); });
+  return [...m.values()];
+}
+// Why a visit stays out of the bill (a short label), or '' when it belongs in it.
+function skipWhy(e, t) {
+  t = t || tpl(e.templateId);
+  if (!t) return '';
+  if (tplOut(t)) return t.name;
+  const jf = jobField(t), job = jf && e.values && e.values[jf.id];
+  if (job && jobOut(job)) return String(job);
+  const sf = storeField(t), st = normal(sf && e.values && e.values[sf.id]);
+  return (st && storesOut().find(n => { const k = normal(n); return k && (st === k || (st.startsWith(k) && /[^A-Z0-9]/.test(st[k.length]))); })) || '';
+}
+function skipSummary() {
+  const list = [...liveTemplates().filter(tplOut).map(t => t.name), ...jobChoices().filter(jobOut)], have = new Set(list.map(normal));
+  storesOut().forEach(n => { if (!have.has(normal(n))) list.push(n); });
+  return list.join(', ') || 'Nothing. Every entry goes in the bill.';
+}
+const whyCounts = rows => { const m = {}; rows.forEach(r => { m[r.why] = (m[r.why] || 0) + 1; }); return Object.keys(m).sort((a, b) => m[b] - m[a]).map(k => `${m[k]} ${k}`).join(', '); };
+async function editSkip() {
+  const tpls = liveTemplates(), jobs = jobChoices();
+  const box = (kind, v, label, on) => `<label class="vf"><input type="checkbox" data-sk="${kind}" value="${esc(v)}" ${on ? 'checked' : ''}><span>${esc(label)}</span></label>`;
+  const r = await modal({
+    title: 'Leave out of the bill',
+    html: `<p class="muted small">Ticked entries never go in a billing file. They stay in your payment export.</p>
+      <h3 class="sec">Job Types</h3>${jobs.map(j => box('job', normal(j), j, jobOut(j))).join('') || '<p class="muted small">None yet.</p>'}
+      <h3 class="sec">Whole templates</h3>${tpls.map(t => box('tpl', t.id, t.name, tplOut(t))).join('')}
+      <label class="fld" style="margin-top:12px"><span class="lab">Also when STORE NUMBER is (one per line)</span><textarea id="skStores" rows="3" autocomplete="off">${esc(storesOut().join('\n'))}</textarea></label><p class="err" id="skErr"></p>`,
+    buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label: 'Save', primary: true }],
+    validate: (id, d) => {
+      if (id !== 'ok' || $$('[data-sk="tpl"]', d).some(x => !x.checked)) return true;
+      $('#skErr', d).textContent = 'Leave at least one template unticked, or the bill would be empty.'; return false;
+    }
+  });
+  if (r.id !== 'ok') return;
+  const on = k => $$(`[data-sk="${k}"]`, r.el).filter(x => x.checked).map(x => x.value), seen = k => $$(`[data-sk="${k}"]`, r.el).map(x => x.value), old = S.billSkip;
+  // keep what was chosen for Job Types and templates that aren't listed right now
+  const c = { late: true, count: 0, at: 0, from: '', to: '', fileName: '', jobs: on('job').concat(old ? old.jobs.filter(j => !seen('job').includes(j)) : []), seenJobs: [...new Set(seen('job').concat(old ? old.seenJobs : []))],
+    tpls: on('tpl').concat(old ? old.tpls.filter(t => !seen('tpl').includes(t)) : []), seenTpls: [...new Set(seen('tpl').concat(old ? old.seenTpls : []))],
+    stores: $('#skStores', r.el).value.split('\n').map(s => s.trim()).filter(Boolean) };
+  S.billSkip = c;
+  LS.set('unbilledAt', 0);
+  commit([{ op: 'set', path: 'bills/settings', data: c }], 'Could not save the list').catch(() => {});
+  VIEWS.export();
+  toast('Saved');
+}
+// Entries that stay out of bills are marked as done once their month is over and dealt with, so they
+// are cleared 30 days later like the rest. Only after they were exported for payment.
+async function finishSkipped() {
+  const bills = S.bills.filter(b => !b.late), before = monthSpan(1).from, list = new Map();
+  S.entries.forEach(e => { const t = tpl(e.templateId); if (t && !e.billedAt && e.adminExportedAt && !e.pending && skipWhy(e, t)) list.set(e.id, { id: e.id, accountId: e.accountId, when: whenOf(t, e) }); });
+  (S.oldUnbilled || []).forEach(u => { if (u.sk && !S.entries.some(e => e.id === u.id)) list.set(u.id, u); });
+  const ops = [];
+  list.forEach(u => {
+    const k = dayKey(u.when), b = bills.find(x => k >= x.from && k <= x.to);
+    if (b || k < before) ops.push({ op: 'update', path: `accounts/${u.accountId}/visits/${u.id}`, data: { billedAt: Date.now(), billId: b ? b.id : 'none', unbilled: false } });
+  });
+  for (let i = 0; i < ops.length; i += 400) await withTimeout(Cloud.batch(ops.slice(i, i + 400)), 60000);
+  if (ops.length) { const gone = new Set(ops.map(o => o.path.split('/').pop())); S.oldUnbilled = (S.oldUnbilled || []).filter(u => !gone.has(u.id)); LS.set('oldUnbilled', S.oldUnbilled); }
+}
+
+/* ----- billing ----- */
+function billState() {
+  if (!S.bx) S.bx = monthSpan(1);
+  return S.bx;
+}
+function readBill() {
+  const c = billState();
+  if ($('#bxF') && $('#bxF').value) c.from = $('#bxF').value;
+  if ($('#bxT') && $('#bxT').value) c.to = $('#bxT').value;
+  const lm = monthSpan(1), tm = { from: monthSpan(0).from, to: dayKey(Date.now()) };
+  $$('.pchip[data-act="bill-span"]').forEach(b => { const s = b.dataset.k === 'last' ? lm : tm; b.classList.toggle('on', s.from === c.from && s.to === c.to); });
+  return c;
+}
+function billView() {
+  refreshUnbilled(3600e3);
+  const c = billState(), lm = monthSpan(1), g = billGaps(), p = LS.get('billFile', null), on = (a, b) => (c.from === a && c.to === b ? ' on' : '');
+  const today = dayKey(Date.now());
+  let html = rulesBanner();
+  if (p) html += `<div class="card" id="billReady"><h2>Check the file, then mark it</h2><p><b>${esc(p.late ? 'Late visits' : spanLabel(p.from, p.to))}</b> · ${plural(p.items.filter(i => !i.sk).length, 'visit')} · made ${esc(fmtDT(p.at))}</p>${p.out ? `<p class="muted small">Left out: ${esc(p.out)}</p>` : ''}<p class="muted small">${esc(p.fileName)}</p>
+      <button type="button" class="btn pink wide" data-act="bill-mark">Mark as billed</button><button type="button" class="link" data-act="bill-drop">Don’t mark, forget this file</button></div>`;
+  if (g.late.length) {
+    const bills = [...new Map(g.late.map(u => [`${u.bill.from}|${u.bill.to}`, u.bill])).values()];
+    html += `<div class="card late" id="billLate"><h2>${plural(g.late.length, 'late visit')}</h2><p class="muted small">Dated in a period you have already billed, but not in that bill. Bill only these, or make the whole period again.</p>
+      <ul class="hist">${g.late.slice(0, 50).map(u => `<li><div><b>${esc(u.title)}</b><span>${esc(accName(u.accountId))} · ${esc(fmtDT(u.when))}</span></div></li>`).join('')}</ul>
+      <button type="button" class="btn pink wide" data-act="bill-late">Make a file of late visits</button>
+      ${bills.map(b => `<button type="button" class="link" data-act="bill-make" data-from="${b.from}" data-to="${b.to}">Make ${esc(spanLabel(b.from, b.to))} again in full</button>`).join('')}</div>`;
+  }
+  html += `<div class="card" id="bxForm"><h2>Make a billing file</h2>
+      <div class="pchips" style="margin-top:12px"><button type="button" class="pchip${on(lm.from, lm.to)}" data-act="bill-span" data-k="last">Last month (${esc(spanLabel(lm.from, lm.to))})</button><button type="button" class="pchip${on(monthSpan(0).from, today)}" data-act="bill-span" data-k="this">This month so far</button></div>
+      <div class="cxdates"><label class="fld"><span class="lab">From</span><input type="date" id="bxF" value="${esc(c.from)}"></label><label class="fld"><span class="lab">To</span><input type="date" id="bxT" value="${esc(c.to)}"></label></div>
+      <p class="err" id="bxErr"></p>
+      <button type="button" class="btn ${p ? 'ghost' : 'pink'} wide" data-act="bill-make">Make billing file</button>
+      <p class="muted small" style="margin-top:12px">One sheet with everyone’s visits, yours included. ACCOUNT and TEMPLATE columns show whose each one is. Making a file changes nothing until you mark it as billed.</p></div>
+    <div class="card" id="billSkip"><h2>Leave out of the bill</h2><p class="muted small">${esc(skipSummary())}</p><button type="button" class="btn ghost wide" data-act="bill-skip">Change</button></div>`;
+  if (g.months.length) html += `<div class="card" id="billMonths"><h2>Not billed yet</h2><p class="muted small">These visits are kept until you bill them.</p><ul class="hist">${g.months.map(m => `<li><div><b>${esc(spanLabel(m.from, m.to))}</b><span>${plural(m.n, 'visit')}</span></div><button type="button" class="btn ghost" data-act="bill-make" data-from="${m.from}" data-to="${m.to}">Make file</button></li>`).join('')}</ul></div>`;
+  html += phonesCard(c.to);
+  const hist = S.bills.slice().sort((a, b) => b.at - a.at).slice(0, 24);
+  if (hist.length) html += `<h3 class="h">Billed</h3><ul class="hist">${hist.map(b => `<li><div><b>${esc(b.late ? 'Late visits' : spanLabel(b.from, b.to))} · ${plural(b.count, 'visit')}</b><span>Marked ${esc(fmtDT(b.at))} · ${esc(b.fileName)}</span></div></li>`).join('')}</ul>`;
   setMain(html);
+}
+// Everyone's visits dated from..to, straight from the database (never from this phone's copy).
+async function billRows(from, to) {
+  const a0 = dayStart(from), a1 = dayEnd(to), rows = [];
+  let lost = 0;
+  await withTimeout(Cloud.getFromServer('config/setup'), 15000); // must be online
+  for (const a of people()) { // a visit's date can be changed, so look a little earlier and at everything after
+    (await withTimeout(Cloud.queryLive(`accounts/${a.id}/visits`, [['createdAt', '>=', a0 - 7 * 864e5]]), 60000)).forEach(d => {
+      const e = Object.assign({}, d.data, { id: d.id, accountId: a.id }), t = tpl(e.templateId);
+      if (!t) { lost++; return; }
+      const w = whenOf(t, e);
+      if (w >= a0 && w <= a1) rows.push({ e, t, w });
+    });
+  }
+  return { rows, lost };
+}
+async function lateRows(ids) {
+  const rows = [];
+  await withTimeout(Cloud.getFromServer('config/setup'), 15000);
+  for (const u of ids) {
+    const d = await withTimeout(Cloud.getFromServer(`accounts/${u.accountId}/visits/${u.id}`), 15000), t = d && tpl(d.templateId);
+    if (t) rows.push({ e: Object.assign({}, d, { id: u.id, accountId: u.accountId }), t, w: whenOf(t, d) });
+  }
+  return { rows, lost: 0 };
+}
+// One sheet for every template: columns with the same name are joined, and a column only one
+// template has (such as CREW) keeps its place and stays blank for the others.
+function billSheet(rows) {
+  const norm = s => String(s).trim().replace(/\s+/g, ' ').toUpperCase(), sets = new Map();
+  rows.forEach(r => {
+    if (sets.has(r.t.id)) return;
+    const n = {};
+    sets.set(r.t.id, sheetCols(r.t).map(c => { const k = norm(c.label); n[k] = (n[k] || 0) + 1; return Object.assign({ key: `${k}#${n[k]}` }, c); }));
+  });
+  const order = [];
+  [...sets.values()].sort((a, b) => b.length - a.length).forEach(cols => {
+    let at = -1;
+    cols.forEach(c => { const i = order.findIndex(o => o.key === c.key); if (i >= 0) at = i; else order.splice(++at, 0, c); });
+  });
+  const has = n => order.some(o => o.key === `${n}#1`);
+  const names = rowNames(rows), byKey = new Map([...sets].map(([id, cols]) => [id, new Map(cols.map(c => [c.key, c]))]));
+  const out = rows.slice().sort((a, b) => a.w - b.w || a.e.createdAt - b.e.createdAt).map(r => [{ s: accName(r.e.accountId) }, { s: r.t.name }]
+    .concat(order.map(o => { const c = byKey.get(r.t.id).get(o.key); return c ? c.cell(r.e, names.get(r.e.id)) : null; })));
+  return XLSXLite.build({ sheetName: 'Billing', headers: [has('ACCOUNT') ? 'ACCOUNT NAME' : 'ACCOUNT', has('TEMPLATE') ? 'TEMPLATE NAME' : 'TEMPLATE'].concat(order.map(o => o.label)), rows: out });
+}
+async function makeBill(span, late) {
+  if (S.billBusy) return;
+  if (!S.billsLoaded) { toast('Still loading. Try again in a moment.'); return; }
+  const c = span || readBill(), err = $('#bxErr');
+  if (err) err.textContent = '';
+  if (!late && c.from > c.to) { if (err) err.textContent = 'The start date is after the end date.'; return; }
+  if (span) S.bx = { from: span.from, to: span.to };
+  S.billBusy = true;
+  toast('Collecting visits…', { ms: 60000 });
+  let got;
+  try { got = late ? await lateRows(late) : await billRows(c.from, c.to); } catch (e) { toast('Billing needs an internet connection. Please try again.'); return; } finally { S.billBusy = false; }
+  got.rows.forEach(r => { r.why = skipWhy(r.e, r.t); });
+  const rows = got.rows.filter(r => !r.why), outs = got.rows.filter(r => r.why), leftOut = whyCounts(outs);
+  if (!rows.length && outs.length) { toast('Nothing to bill', { ms: 1000 }); await modal({ title: 'Nothing to bill', html: `<p>Every entry for those dates is left out of the bill: ${esc(leftOut)}.</p>` }); return; }
+  if (!rows.length) { toast(late ? 'Those visits are no longer there' : 'No visits for those dates'); if (late) LS.set('unbilledAt', 0); return; }
+  const days = rows.map(r => dayKey(r.w)).sort(), from = late ? days[0] : c.from, to = late ? days[days.length - 1] : c.to;
+  const fileName = `${FILE_APP}_Billing_${late ? 'late_visits' : `${from}_to_${to}`}_made_${fileStamp()}.xlsx`;
+  const file = new File([billSheet(rows)], fileName, { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+  const before = rows.filter(r => r.e.billedAt).length, unpaid = rows.filter(r => !r.e.adminExportedAt).length, all = got.rows.every(r => r.e.billedAt);
+  if (!all) LS.set('billFile', { late: !!late, from, to, at: Date.now(), fileName, out: leftOut, items: got.rows.map(r => Object.assign({ id: r.e.id, a: r.e.accountId, u: r.e.updatedAt || 0 }, r.why ? { sk: 1 } : {})) });
+  const per = people().map(a => ({ a, n: rows.filter(r => r.e.accountId === a.id).length })).filter(x => x.n);
+  const notes = [];
+  if (to >= dayKey(Date.now()) && !late) notes.push('This period isn’t over yet. Visits saved after this will show as late.');
+  if (unpaid) notes.push(`${plural(unpaid, 'visit')} ${unpaid === 1 ? 'isn’t' : 'aren’t'} in a payment export yet, so ${unpaid === 1 ? 'it' : 'they'} can still be changed. Best to do the payment export first.`);
+  if (before) notes.push(before === rows.length ? 'All of these were already marked as billed.' : `${plural(before, 'visit')} ${before === 1 ? 'was' : 'were'} already billed before.`);
+  if (got.lost) notes.push(`${plural(got.lost, 'visit')} left out: the template no longer exists.`);
+  toast(`${plural(rows.length, 'visit')} ready`, { ms: 1500 });
+  if (S.view === 'export') VIEWS.export();
+  await modal({ title: 'Billing file ready', html: `<p><b>${esc(late ? 'Late visits' : spanLabel(from, to))}</b> · ${plural(rows.length, 'visit')}</p><p class="muted small">${esc(per.map(x => `${x.a.name} ${x.n}`).join(' · '))}</p>${outs.length ? `<p class="note" id="leftOut" style="margin-top:10px"><b>${plural(outs.length, 'entry', 'entries')} left out:</b> ${esc(leftOut)}</p>` : ''}${notes.map(n => `<p class="note" style="margin-top:10px">${esc(n)}</p>`).join('')}${all ? '' : '<p class="muted small" style="margin-top:10px">Check the file, then come back here and tap <b>Mark as billed</b>.</p>'}`,
+    buttons: [{ id: 'cancel', label: 'Close' }, { id: 'ok', label: 'Share', primary: true }], validate: id => { if (id === 'ok') shareFiles([file]); return true; } });
+}
+// Marks exactly the visits in the file. If any was added, changed or deleted since, the file has to be made again.
+async function markBilled() {
+  const p = LS.get('billFile', null);
+  if (!p || S.billBusy) return;
+  const what = p.late ? 'the late visits' : spanLabel(p.from, p.to);
+  const nIn = p.items.filter(i => !i.sk).length, nOut = p.items.length - nIn;
+  if (!(await confirmBox(`Mark ${what} as billed?`, `${plural(nIn, 'visit')}${nOut ? `, and ${plural(nOut, 'left-out entry', 'left-out entries')} as done` : ''}. They can’t be changed after this. Each one is deleted 30 days after it is both exported for payment and billed, so keep your Excel file safe.`, 'Mark as billed'))) return;
+  S.billBusy = true;
+  toast('Checking the visits…', { ms: 60000 });
+  let rows;
+  try { rows = (p.late ? await lateRows(p.items.map(i => ({ id: i.id, accountId: i.a }))) : await billRows(p.from, p.to)).rows; } catch (e) { toast('Marking needs an internet connection. Please try again.'); return; } finally { S.billBusy = false; }
+  rows.forEach(r => { r.why = skipWhy(r.e, r.t); });
+  // only what is, or was, in the file has to match it; left-out entries are simply marked along
+  const now = new Map(rows.filter(r => !r.why).map(r => [r.e.id, r.e])), was = new Map(p.items.filter(i => !i.sk).map(i => [i.id, i]));
+  const gone = [...was.keys()].filter(id => !now.has(id)).length, added = [...now.keys()].filter(id => !was.has(id)).length;
+  const edited = [...was.values()].filter(i => now.has(i.id) && (now.get(i.id).updatedAt || 0) !== i.u).length;
+  if (gone || added || edited) {
+    const bits = [added && `${added} added`, edited && `${edited} changed`, gone && `${gone} deleted or left out`].filter(Boolean).join(', ');
+    toast('Not marked', { ms: 1500 });
+    const r = await modal({ title: 'The visits have changed', html: `<p>Since you made this file: ${bits}. Nothing was marked. Make the file again so your bill matches.</p>`, buttons: [{ id: 'cancel', label: 'Close' }, { id: 'ok', label: 'Make it again', primary: true }] });
+    if (r.id === 'ok') makeBill(p.late ? null : { from: p.from, to: p.to }, p.late ? [...now.values()].map(e => ({ id: e.id, accountId: e.accountId })) : null);
+    return;
+  }
+  const at = Date.now(), id = uid('b_'), todo = rows.filter(r => !r.e.billedAt);
+  const ops = todo.map(r => ({ op: 'update', path: visitPath(r.e), data: { billedAt: at, billId: id, unbilled: false } }));
+  const bill = { at, from: p.from, to: p.to, late: !!p.late, count: nIn, out: p.out || '', added: todo.length, fileName: p.fileName };
+  ops.push({ op: 'set', path: `bills/${id}`, data: bill });
+  try { await withTimeout(commit(ops, 'Could not mark the visits'), 60000); } catch (e) { if (e && e.code === 'timeout') toast('Could not confirm. Check the internet connection, then tap Mark as billed again.', { ms: 6000 }); return; }
+  const done = new Set(todo.map(r => r.e.id));
+  S.entries.forEach(e => { if (done.has(e.id)) Object.assign(e, { billedAt: at, billId: id, unbilled: false }); });
+  if (!S.bills.some(b => b.id === id)) S.bills.push(Object.assign({ id }, bill));
+  S.oldUnbilled = (S.oldUnbilled || []).filter(u => !done.has(u.id));
+  LS.set('oldUnbilled', S.oldUnbilled);
+  LS.set('billFile', null);
+  if (S.view === 'export') VIEWS.export();
+  toast(`${plural(nIn, 'visit')} marked as billed`);
+}
+const FILE_APP = 'Shelfie';
+// Columns of one visit, photos by file name (as plain text), then their captions.
+function sheetCols(t) {
+  const out = exportCols(t).map(f => ({ label: f.label, cell: e => cellFor(f, e.values[f.id]) }));
+  photoFields(t).forEach(f => {
+    for (let i = 0; i < photoMax(f); i++) out.push({ label: `${f.label} ${i + 1}`, cell: (e, names) => { const p = photoList(e.values[f.id])[i]; return p ? { s: names[p.id] } : null; } });
+    for (let i = 0; i < photoMax(f); i++) out.push({ label: `${f.label} ${i + 1} CAPTION`, cell: e => { const p = photoList(e.values[f.id])[i]; return p && capOf(p) ? { s: capOf(p) } : null; } });
+  });
+  return out;
+}
+// The photo names each person's payment export uses: date_store.jpg, then _2, _3; b, c, … for the same store again that day.
+function photoBase(t, e, seen) {
+  const d = new Date(whenOf(t, e));
+  const store = String(entryTitle(t, e)).replace(/[\\/:*?"<>|\s]+/g, '-').replace(/^-+|-+$/g, '') || 'visit';
+  let base = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${store}`;
+  seen[base] = (seen[base] || 0) + 1;
+  if (seen[base] > 1) base += String.fromCharCode(96 + seen[base]);
+  return base;
+}
+function rowNames(rows) {
+  const seen = {}, out = new Map();
+  rows.slice().sort((a, b) => a.e.createdAt - b.e.createdAt).forEach(r => {
+    const g = `${r.e.accountId}|${r.t.id}`, base = photoBase(r.t, r.e, seen[g] || (seen[g] = {})), names = {};
+    let k = 0;
+    photoFields(r.t).forEach(f => photoList(r.e.values[f.id]).slice(0, photoMax(f)).forEach(p => { k++; names[p.id] = `${base}${k > 1 ? '_' + k : ''}.jpg`; }));
+    out.set(r.e.id, names);
+  });
+  return out;
 }
 /* ---------------- client export ---------------- */
 // A client exports any dates, for everyone or one account, as often as they like.
@@ -426,7 +845,7 @@ function exportViewClient() {
       <p class="err" id="cxErr"></p>
       <button type="button" class="btn pink wide" data-act="client-export">Export</button>
       <p class="muted small" id="cxLeft" style="text-align:center;margin-top:8px">${S.cxUsed != null ? `${Math.max(0, CLIENT_DAILY - S.cxUsed)} of ${CLIENT_DAILY} exports left today` : `Up to ${CLIENT_DAILY} exports a day`}</p>
-      <p class="muted small" style="margin-top:12px">One Excel file. A NAME column shows whose visit it is, and photos are listed by file name (open them in the app). Visits and photos are kept until 30 days after your admin’s export.</p></div>`);
+      <p class="muted small" style="margin-top:12px">One Excel file. A NAME column shows whose visit it is, and photos are listed by file name (open them in the app). Visits and photos stay here for at least 30 days after your admin’s export.</p></div>`);
 }
 function readCX() {
   const c = cxState(), g = id => $('#' + id);
@@ -460,17 +879,15 @@ async function clientExport() {
   toast('Collecting visits…', { ms: 60000 });
   const rows = [];
   try {
-    for (const a of accs) {
-      const filters = [];
-      if (fromMs != null) filters.push(['createdAt', '>=', fromMs - 2 * 864e5]); // a little margin: a visit's time can be edited
-      if (toMs + 15 * 864e5 < Date.now()) filters.push(['createdAt', '<=', toMs + 15 * 864e5]);
-      (await withTimeout(Cloud.query(`accounts/${a.id}/visits`, filters), 60000)).forEach(d => {
-        const e = Object.assign({}, d.data, { id: d.id, accountId: a.id });
-        if (e.templateId !== t.id) return;
-        const w = whenOf(t, e);
-        if ((fromMs == null || w >= fromMs) && w <= toMs) rows.push(e);
-      });
-    }
+    const filters = [], names = new Set(accs.map(a => a.id));
+    if (fromMs != null) filters.push(['createdAt', '>=', fromMs - 2 * 864e5]); // a little margin: a visit's time can be edited
+    if (toMs + 15 * 864e5 < Date.now()) filters.push(['createdAt', '<=', toMs + 15 * 864e5]);
+    (await withTimeout(Cloud.queryLive(`clientViews/${myAcc()}/visits`, filters), 60000)).forEach(d => {
+      const e = Object.assign({}, d.data, { id: d.id });
+      if (e.templateId !== t.id || !names.has(e.accountId)) return;
+      const w = whenOf(t, e);
+      if ((fromMs == null || w >= fromMs) && w <= toMs) rows.push(e);
+    });
   } catch (e) { toast('Exporting needs an internet connection. Please try again.'); return; }
   if (!rows.length) { toast('No visits for those choices. This didn’t count as an export.'); return; }
   try { // count it (the rules refuse a 6th)
@@ -487,16 +904,6 @@ async function clientExport() {
   await modal({ title: 'File ready', html: `<p>${esc(file.name)}</p><p class="muted small">${plural(rows.length, 'visit')}${extra}</p>`, buttons: [{ id: 'cancel', label: 'Close' }, { id: 'ok', label: 'Share', primary: true }],
     validate: id => { if (id === 'ok') shareFiles([file]); return true; } });
 }
-function exportHistory(list) {
-  const hist = list.slice().sort((a, b) => b.at - a.at).slice(0, 30);
-  if (!hist.length) return '';
-  return `<h3 class="h">Previous exports</h3><ul class="hist">${hist.map(x => {
-    const t = tpl(x.templateId);
-    const who = isAdmin() ? `${accName(x.accountId)} · ` : '';
-    return `<li><div><b>${esc(fmtDT(x.at))} · ${plural(x.count, 'visit')}</b><span>${esc(who)}${esc(x.fileName)}${t && !isAdmin() && S.templates.length > 1 ? ' · ' + esc(t.name) : ''}</span></div><button type="button" class="btn ghost" data-act="reshare" data-id="${esc(x.id)}">Share again</button></li>`;
-  }).join('')}</ul><p class="muted small">“Share again” rebuilds the same visits as they are now. It doesn't change what counts as new. Visits and their photos are cleared 30 days after export.</p>`;
-}
-
 VIEWS.templates = () => {
   setTop(`<h1>Templates</h1><p class="sub">Each template has its own fields and Excel columns. Helpers only see the ones you give them on the Team tab.</p>`);
   const active = tpl();
@@ -506,7 +913,7 @@ VIEWS.templates = () => {
   setMain(`${liveTemplates().map(card).join('')}
     <div class="row"><button type="button" class="btn pink" data-act="new-tpl">${svg('plus')} New template</button><button type="button" class="btn ghost" data-act="import-tpl">Import template file</button></div>
     <p class="muted small" style="margin-top:14px">Products change? Open the template and add, rename, reorder or remove fields. Visits already saved keep their numbers.</p>
-    ${removed.length ? `<h3 class="h">Removed templates</h3><ul class="hist">${removed.map(t => `<li><div><b>${esc(t.name)}</b><span>Hidden from everyone. Its visits are kept.</span></div><button type="button" class="btn ghost" data-act="restore-tpl" data-id="${esc(t.id)}">Bring back</button></li>`).join('')}</ul>` : ''}`);
+    ${removed.length ? `<h3 class="h">Removed templates</h3><ul class="hist">${removed.map(t => `<li><div><b>${esc(t.name)}</b><span>Hidden from everyone. Its visits are kept.</span></div><button type="button" class="btn ghost" data-act="restore-tpl" data-id="${esc(t.id)}">Bring back</button><button type="button" class="btn danger" data-act="wipe-tpl" data-id="${esc(t.id)}">Delete</button></li>`).join('')}</ul>` : ''}`);
 };
 
 VIEWS.settings = () => {
@@ -523,7 +930,9 @@ VIEWS.settings = () => {
     <div class="card"><h2>Scanner check</h2><p class="muted small">If scanning won't start, this shows which part is missing or blocked.</p>
       <div class="row" style="margin-top:12px"><button type="button" class="btn ghost" data-act="check">Check scanner</button></div><div id="chk" class="small"></div></div>
     ${isAdmin() ? `<div class="card"><h2>Backup</h2><p class="muted small">Saves every template and every visit from everyone into one file. Keep one somewhere safe now and then. Photos are not in this file; they are in each export ZIP.</p>
-      <div class="row" style="margin-top:12px"><button type="button" class="btn pink" data-act="backup">Save backup file</button>${S.oldCount ? '<button type="button" class="btn ghost" data-act="import-old">Move in visits from the earlier version</button>' : ''}</div></div>` : ''}`);
+      <div class="row" style="margin-top:12px"><button type="button" class="btn pink" data-act="backup">Save backup file</button>${S.oldCount ? '<button type="button" class="btn ghost" data-act="import-old">Move in visits from the earlier version</button>' : ''}</div></div>
+    <div class="card"><h2>Free up space</h2><p class="muted small">Visits are deleted by themselves 30 days after they are both exported for payment and billed. Photos use the most space. If you need the space sooner, you can clear them now.</p>
+      <div class="row" style="margin-top:12px"><button type="button" class="btn ghost" data-act="free-space">Choose what to clear</button></div></div>` : ''}`);
 };
 
 { // a client doesn't scan: no scanner settings
@@ -535,11 +944,11 @@ VIEWS.settings = () => {
 const roleRank = r => (r === 'admin' ? 0 : r === 'client' ? 2 : 1);
 const accSort = (a, b) => roleRank(a.role) - roleRank(b.role) || String(a.name).localeCompare(String(b.name));
 VIEWS.team = () => {
-  setTop(`<h1>Team</h1><p class="sub">Add helpers and clients, send their join links, and choose which templates helpers get.</p>`);
+  setTop(`<h1>Team</h1><p class="sub">Add helpers and clients, send their join links, and choose what each of them sees.</p>`);
   const card = a => {
     const devs = S.devices.filter(d => d.accountId === a.id).length;
     const tn = (a.templateIds || []).map(id => tpl(id)).filter(t => t && !t.archived).map(t => t.name);
-    const what = a.role === 'admin' ? 'all templates, everyone’s visits' : a.role === 'client' ? 'sees everything, view only' : (tn.length ? tn.join(', ') : 'no template yet');
+    const what = a.role === 'admin' ? 'all templates, everyone’s visits' : a.role === 'client' ? `sees ${liveTemplates().filter(t => cvOf(a.id) && cvOf(a.id).views[t.id]).map(t => t.name + (cvOf(a.id).views[t.id] === 'all' ? '' : ` (${fieldsNote(t, cvOf(a.id).views[t.id])})`)).join(', ') || 'no template yet'}, view only` : (tn.length ? tn.join(', ') : 'no template yet');
     return `<button type="button" class="card tpl" data-act="open-acc" data-id="${esc(a.id)}"><h2>${esc(a.name)}${a.role === 'admin' ? '<span class="on">You · admin</span>' : ''}${a.role === 'client' ? '<span class="on">Client</span>' : ''}${a.active === false ? '<span class="off">Switched off</span>' : ''}</h2><p class="muted small">${devs}/${a.maxDevices} ${a.maxDevices === 1 ? 'phone' : 'phones'} · ${esc(what)}</p></button>`;
   };
   const all = S.accounts.slice().sort(accSort), off = all.filter(a => a.active === false);
@@ -578,12 +987,202 @@ async function addHelper() {
   showLink(name, code);
   scheduleRender();
 }
+/* ---------------- what each client may see ---------------- */
+// A database can't hide one field of a visit from someone allowed to read that visit, so clients never
+// read the visits themselves. Each client has its own copies under clientViews/{client}, holding only
+// the templates and fields the admin chose. The phone that saves a visit writes the copies too; the
+// admin's phone rebuilds them when the choice changes and repairs any that are missing or out of date.
+// config/clientViews: { v, list: [{ id, v, ready, views: { templateId: 'all' or [field ids] } }] }.
+// v goes up with every change; a visit's cv says which version its copies were made with.
+const cvList = () => (S.cv && S.cv.list) || [];
+const cvOf = id => cvList().find(c => c.id === id) || null;
+const copyPath = (cid, vid) => `clientViews/${cid}/visits/${vid}`;
+const stable = x => JSON.stringify(x, (k, v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.keys(v).sort().reduce((o, q) => { if (v[q] !== undefined) o[q] = v[q]; return o; }, {}) : v));
+const alwaysShown = t => (t.fields.find(f => f.type === 'datetime') || {}).id; // the list and the dates in an export need it
+const pickable = t => t.fields.filter(f => f.type !== 'section');
+function clientTpl(t, view) { // the template as this client gets it: nothing about hidden fields
+  if (view === 'all') return Object.assign(clone(t), { all: true, show: [] });
+  const fields = [];
+  let head = null;
+  t.fields.forEach(f => {
+    if (f.type === 'section') { head = f; return; }
+    if (!view.includes(f.id)) return;
+    if (head) { fields.push(head); head = null; }
+    fields.push(f);
+  });
+  return clone({ id: t.id, name: t.name, sheetName: t.sheetName || t.name, createdAt: t.createdAt || 0, archived: !!t.archived, fields, all: false, show: view });
+}
+function clientVisit(e, c) {
+  const view = c.views[e.templateId], all = view === 'all', t = tpl(e.templateId);
+  if (!view) return null;
+  const values = {}, auto = t && t.fields.find(f => f.type === 'autoid');
+  Object.keys(e.values || {}).forEach(k => { if (all || view.includes(k)) values[k] = e.values[k]; });
+  return { accountId: e.accountId, templateId: e.templateId, code: all || (auto && view.includes(auto.id)) ? e.code || '' : '', values, createdAt: e.createdAt, updatedAt: e.updatedAt || 0, day: e.day || dayKey(e.createdAt) };
+}
+function sendCopies(e, gone) {
+  const ops = [];
+  cvList().forEach(c => {
+    if (!c.views[e.templateId]) return;
+    ops.push(gone ? { op: 'delete', path: copyPath(c.id, e.id) } : { op: 'set', path: copyPath(c.id, e.id), data: clientVisit(e, c) });
+  });
+  // right after the visit itself, one at a time: a copy refused because this phone has an old choice is put right by the admin's phone
+  if (ops.length) setTimeout(() => ops.forEach(o => Cloud.batch([o]).catch(() => {})), 0);
+}
+const cvTplOps = t => cvList().filter(c => c.views[t.id]).map(c => ({ op: 'set', path: `clientViews/${c.id}/templates/${t.id}`, data: clientTpl(t, c.views[t.id]) }));
+// Saves a client's choice (views) or forgets the client (null), then rebuilds its copies.
+function setViews(id, views) {
+  const was = cvOf(id), v = Math.max(Date.now(), ((S.cv && S.cv.v) || 0) + 1), ops = [];
+  const list = cvList().filter(c => c.id !== id);
+  if (views) list.push({ id, v, ready: 0, views });
+  S.cv = { v, list };
+  S.cvMine = true;
+  Object.keys((was && was.views) || {}).forEach(tid => { if (!views || !views[tid]) ops.push({ op: 'delete', path: `clientViews/${id}/templates/${tid}` }); });
+  Object.keys(views || {}).forEach(tid => { const t = tpl(tid); if (t) ops.push({ op: 'set', path: `clientViews/${id}/templates/${tid}`, data: clientTpl(t, views[tid]) }); });
+  ops.push({ op: 'set', path: 'config/clientViews', data: S.cv });
+  return ops;
+}
+function onViews(d) {
+  S.cv = d; S.cvLoaded = true;
+  if (!isAdmin()) return;
+  S.rulesOld = Object.assign({}, S.rulesOld, { cv: false });
+  planViews(1500);
+  scheduleRender();
+}
+function planViews(ms) { if (isAdmin()) { clearTimeout(S.cvTimer); S.cvTimer = setTimeout(workViews, ms); } }
+async function workViews() {
+  if (!isAdmin() || !S.cvLoaded || !navigator.onLine) return;
+  if (S.cvBusy) { planViews(1500); return; }
+  S.cvBusy = true;
+  let again = 0;
+  try {
+    if (!S.cv) await firstViews();
+    else if (cvList().some(c => c.ready !== c.v)) {
+      if (S.cvMine || S.cvWaited) await buildViews(); else { S.cvWaited = true; again = 20000; } // another admin device may be doing it
+    } else { S.cvWaited = false; await repairViews(); await auditViews(); }
+  } catch (e) { console.warn('client copies', e); again = 60000; }
+  S.cvBusy = false;
+  if (again) planViews(again);
+}
+// Clients added before this version keep seeing everything until the admin chooses.
+async function firstViews() {
+  if (await withTimeout(Cloud.getFromServer('config/clientViews'), 15000)) return;
+  const accs = await withTimeout(Cloud.queryLive('accounts', []), 20000), tpls = (await withTimeout(Cloud.queryLive('templates', []), 20000)).map(d => Object.assign({}, d.data, { id: d.id }));
+  const v = Date.now(), views = {};
+  tpls.forEach(t => { views[t.id] = 'all'; });
+  const cv = { v, list: accs.filter(a => a.data.role === 'client').map(a => ({ id: a.id, v, ready: 0, views })) };
+  const ops = [].concat(...cv.list.map(c => tpls.map(t => ({ op: 'set', path: `clientViews/${c.id}/templates/${t.id}`, data: clientTpl(t, 'all') }))));
+  S.cvMine = true;
+  await withTimeout(Cloud.batch(ops.concat([{ op: 'set', path: 'config/clientViews', data: cv }])), 30000);
+}
+const runOps = async ops => { for (let i = 0; i < ops.length; i += 400) await withTimeout(Cloud.batch(ops.slice(i, i + 400)), 60000); };
+// Makes every copy for the clients whose choice changed. Anything now hidden is removed first.
+async function buildViews() {
+  const ver = S.cv.v, todo = cvList().filter(c => c.ready !== c.v), rows = [];
+  for (const a of (await withTimeout(Cloud.queryLive('accounts', []), 20000)).filter(x => x.data.role !== 'client')) {
+    (await withTimeout(Cloud.queryLive(`accounts/${a.id}/visits`, []), 60000)).forEach(d => rows.push(Object.assign({}, d.data, { id: d.id, accountId: a.id })));
+  }
+  for (const c of todo) {
+    const have = new Map((await withTimeout(Cloud.queryLive(`clientViews/${c.id}/visits`, []), 60000)).map(d => [d.id, stable(d.data)])), put = [];
+    rows.forEach(e => {
+      const d = clientVisit(e, c);
+      if (!d) return;
+      if (have.get(e.id) !== stable(d)) put.push({ op: 'set', path: copyPath(c.id, e.id), data: d, had: have.has(e.id) });
+      have.delete(e.id);
+    });
+    await runOps([...have.keys()].map(id => ({ op: 'delete', path: copyPath(c.id, id) })));
+    await runOps(put.sort((a, b) => b.had - a.had));
+  }
+  // visits the phones still follow get the new version, so only later arrivals need a repair
+  const since = Date.now() - 32 * 864e5, seen = rows.filter(e => (e.cv || 0) < ver && (!e.adminExportedAt || e.createdAt >= since));
+  seen.forEach(e => S.cvDone.set(e.id, e.updatedAt || 0));
+  for (let i = 0; i < seen.length; i += 400) {
+    const ops = seen.slice(i, i + 400).map(e => ({ op: 'update', path: visitPath(e), data: { cv: ver } }));
+    try { await withTimeout(Cloud.batch(ops), 60000); } catch (x) { // one was deleted meanwhile: do the rest one by one
+      if (x && x.code === 'timeout') throw x;
+      for (const o of ops) await Cloud.batch([o]).catch(() => {});
+    }
+  }
+  const now = await withTimeout(Cloud.getFromServer('config/clientViews'), 15000);
+  if (!now) return;
+  now.list.forEach(c => { if (todo.some(x => x.id === c.id && x.v === c.v)) c.ready = c.v; });
+  await withTimeout(Cloud.batch([{ op: 'set', path: 'config/clientViews', data: now }]), 20000);
+  S.cv = now; S.cvMine = false; S.cvWaited = false;
+  if (todo.length) toast(`${todo.map(c => accName(c.id)).join(', ')}: updated what they see`);
+  planViews(1500);
+}
+// Visits that came from a phone with an older choice, or an older version of the app.
+async function repairViews() {
+  if (!cvList().length) return;
+  const need = S.entries.filter(e => !e.pending && (cvList().some(c => (e.cv || 0) < c.v) || (S.cvDone.has(e.id) && S.cvDone.get(e.id) !== (e.updatedAt || 0))));
+  for (const e of need.slice(0, 300)) await fixCopies(e);
+  if (need.length > 300) planViews(3000);
+}
+async function fixCopies(e) {
+  const ops = cvList().map(c => ({ c, d: clientVisit(e, c) })).map(x => (x.d ? { op: 'set', path: copyPath(x.c.id, e.id), data: x.d } : { op: 'delete', path: copyPath(x.c.id, e.id) }));
+  const at = e.updatedAt || 0;
+  try { await withTimeout(Cloud.batch(ops.concat([{ op: 'update', path: visitPath(e), data: { cv: S.cv.v } }])), 20000); S.cvDone.set(e.id, at); } catch (x) { if (x && x.code === 'timeout') throw x; }
+}
+// Once a day: compares the last week's copies with the visits, in case one was missed or left behind.
+async function auditViews() {
+  if (!cvList().length || Date.now() - LS.get('viewsAudit', 0) < 864e5 || !S.entries.length) return;
+  const from = Date.now() - 8 * 864e5, recent = S.entries.filter(e => !e.pending && e.createdAt >= from), bad = new Set();
+  for (const c of cvList()) {
+    const have = new Map((await withTimeout(Cloud.queryLive(`clientViews/${c.id}/visits`, [['createdAt', '>=', from]]), 30000)).map(d => [d.id, d.data]));
+    recent.forEach(e => { const d = clientVisit(e, c), h = have.get(e.id); if (d ? !h || stable(h) !== stable(d) : h) bad.add(e); have.delete(e.id); });
+    for (const [id, d] of have) { // no longer on this phone: gone from the database too?
+      if (!(await withTimeout(Cloud.getFromServer(`accounts/${d.accountId}/visits/${id}`), 15000))) await Cloud.batch([{ op: 'delete', path: copyPath(c.id, id) }]);
+    }
+  }
+  for (const e of bad) await fixCopies(e);
+  LS.set('viewsAudit', Date.now());
+}
+
+/* ----- choosing it, in the client's panel ----- */
+const fieldsNote = (t, view) => (view === 'all' ? 'All fields' : `${pickable(t).filter(f => view.includes(f.id)).length} of ${pickable(t).length} fields`);
+function viewsHTML(views) {
+  const rows = liveTemplates().map(t => `<div class="vrow"><label class="tgl"><span><b>${esc(t.name)}</b><small>${views[t.id] ? esc(fieldsNote(t, views[t.id])) : 'Hidden from this client'}</small></span><input type="checkbox" data-vtpl="${esc(t.id)}" ${views[t.id] ? 'checked' : ''}></label>${views[t.id] ? `<button type="button" class="btn ghost" data-act="view-fields" data-tid="${esc(t.id)}">Choose fields</button>` : ''}</div>`).join('');
+  return rows || '<p class="muted small">No templates yet.</p>';
+}
+function readViews() { // template switches on the panel
+  $$('#aeForm [data-vtpl]').forEach(x => {
+    const id = x.dataset.vtpl;
+    if (x.checked && !AE.views[id]) AE.views[id] = AE.kept[id] || 'all';
+    else if (!x.checked && AE.views[id]) { AE.kept[id] = AE.views[id]; delete AE.views[id]; }
+  });
+}
+async function chooseFields(tid) {
+  const t = tpl(tid), view = AE.views[tid], fixed = alwaysShown(t), on = f => view === 'all' || view.includes(f.id) || f.id === fixed;
+  let sec = '';
+  const r = await modal({
+    title: `${t.name}: what ${AE.a.name} sees`,
+    html: `<label class="tgl"><span><b>All fields</b><small>Also any field you add later</small></span><input type="checkbox" id="vfAll" ${view === 'all' ? 'checked' : ''}></label>
+      <div id="vfList" ${view === 'all' ? 'hidden' : ''}><p class="row" style="margin:10px 0 4px"><button type="button" class="link" id="vfOn">Tick all</button><button type="button" class="link" id="vfOff">Untick all</button></p>
+      ${t.fields.map(f => { if (f.type === 'section') { sec = f.label; return `<h3 class="sec">${esc(sec)}</h3>`; }
+        return `<label class="vf"><input type="checkbox" value="${esc(f.id)}" ${on(f) ? 'checked' : ''} ${f.id === fixed ? 'disabled' : ''}><span>${esc(f.label)}${f.id === fixed ? '<small>Always shown</small>' : f.type === 'photo' ? '<small>Each photo has the date, time, store number, GPS and caption printed on it</small>' : ''}</span></label>`; }).join('')}</div><p class="err" id="vfErr"></p>`,
+    buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label: 'Done', primary: true }],
+    onOpen: d => {
+      $('#vfAll', d).onchange = e => { $('#vfList', d).hidden = e.target.checked; };
+      const all = v => $$('#vfList input', d).forEach(x => { if (!x.disabled) x.checked = v; });
+      $('#vfOn', d).onclick = () => all(true); $('#vfOff', d).onclick = () => all(false);
+    },
+    validate: (id, d) => {
+      if (id !== 'ok' || $('#vfAll', d).checked || $$('#vfList input', d).some(x => x.checked && !x.disabled)) return true;
+      $('#vfErr', d).textContent = 'Tick at least one field.'; return false;
+    }
+  });
+  if (r.id !== 'ok' || !AE) return;
+  AE.views[tid] = $('#vfAll', r.el).checked ? 'all' : $$('#vfList input', r.el).filter(x => x.checked).map(x => x.value);
+  renderAE();
+}
 async function addClient() {
+  if (!S.cvLoaded || !S.cv) { toast(S.rulesOld && S.rulesOld.cv ? 'Publish the new database rules first' : 'Still loading. Try again in a moment.'); return; }
   const r = await modal({
     title: 'Add client',
-    html: `<p class="muted small">A client sees everyone’s visits, view only, and can export any dates. Exporting never marks anything as exported for you.</p>
+    html: `<p class="muted small">A client sees everyone’s visits for the templates you choose, view only, and can export any dates. Exporting never marks anything as exported for you.</p>
       <label class="fld"><span class="lab">Name</span><input id="acName" type="text" value="${S.accounts.some(a => a.name === 'Client Account') ? '' : 'Client Account'}" placeholder="e.g. Client Account" autocomplete="off"></label>
       <label class="fld"><span class="lab">Phones that can use this account</span><select id="acMax">${[1, 2, 3, 4, 5].map(n => `<option value="${n}">${n === 1 ? '1 phone' : n + ' phones'}</option>`).join('')}</select></label>
+      <h3 class="sec">Templates this client can see</h3>${liveTemplates().map(t => `<label class="tgl"><span><b>${esc(t.name)}</b></span><input type="checkbox" data-actpl="${esc(t.id)}"></label>`).join('')}
+      <p class="muted small">Starts with all fields. To hide some, open the client on the Team tab before you send the link.</p>
       <p class="err" id="acErr"></p>`,
     buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label: 'Create', primary: true }],
     onOpen: d => $('#acName', d).focus(),
@@ -592,6 +1191,7 @@ async function addClient() {
       const n = $('#acName', d).value.trim();
       if (!n) { $('#acErr', d).textContent = 'Give the client account a name.'; return false; }
       if (S.accounts.some(a => a.name.toLowerCase() === n.toLowerCase())) { $('#acErr', d).textContent = 'Someone already has that name.'; return false; }
+      if (!$$('[data-actpl]', d).some(x => x.checked)) { $('#acErr', d).textContent = 'Choose at least one template.'; return false; }
       return true;
     }
   });
@@ -601,7 +1201,7 @@ async function addClient() {
   const id = 'c_' + newJoinCode().slice(0, 8).toLowerCase();
   const code = newJoinCode();
   const acc = { name, role: 'client', maxDevices, deviceCount: 0, active: true, templateIds: [], joinCode: code, createdAt: Date.now() };
-  commit([{ op: 'set', path: `accounts/${id}`, data: acc }, { op: 'set', path: `joinCodes/${code}`, data: { accountId: id, name } }], 'Could not add the client').catch(() => {});
+  commit([{ op: 'set', path: `accounts/${id}`, data: acc }, { op: 'set', path: `joinCodes/${code}`, data: { accountId: id, name } }].concat(setViews(id, $$('[data-actpl]', r.el).filter(x => x.checked).reduce((o, x) => Object.assign(o, { [x.dataset.actpl]: 'all' }), {}))), 'Could not add the client').then(() => planViews(0), () => {});
   S.accounts.push(Object.assign({ id }, acc));
   showLink(name, code);
   scheduleRender();
@@ -629,7 +1229,8 @@ let AE = null;
 function openAccount(id) {
   const a = S.accounts.find(x => x.id === id);
   if (!a) return;
-  AE = { id, a: clone(a), dirty: false };
+  const cv = cvOf(id);
+  AE = { id, a: clone(a), dirty: false, views: clone((cv && cv.views) || {}), kept: {} };
   renderAE();
 }
 function renderAE() {
@@ -642,7 +1243,7 @@ function renderAE() {
       ${a.active === false ? '<p class="note">This account is switched off. Its phones can’t open or send visits until you switch it back on.</p>' : ''}
       <label class="fld"><span class="lab">Name</span><input id="aeName" type="text" value="${esc(a.name)}" autocomplete="off"></label>
       ${adm ? '<p class="muted small">Your admin link works on up to 2 phones or computers.</p>' : `<label class="fld"><span class="lab">Phones that can use this account</span><select id="aeMax">${[1, 2, 3, 4, 5].map(n => `<option value="${n}" ${a.maxDevices === n ? 'selected' : ''}>${n === 1 ? '1 phone' : n + ' phones'}</option>`).join('')}</select></label>
-      ${a.role === 'client' ? '<p class="note">A client sees everyone’s visits and all templates, view only, and can export any dates. Exporting never changes anything for you.</p>' : `<h3 class="sec">Templates</h3>${tpls.map(t => `<label class="tgl"><span><b>${esc(t.name)}</b></span><input type="checkbox" data-tpl="${esc(t.id)}" ${(a.templateIds || []).includes(t.id) ? 'checked' : ''}></label>`).join('') || '<p class="muted small">No templates yet.</p>'}`}`}
+      ${a.role === 'client' ? `<p class="note">A client sees everyone’s visits, view only, and can export any dates. Exporting never changes anything for you.</p><h3 class="sec">What this client sees</h3>${S.cvLoaded && S.cv ? viewsHTML(AE.views) : `<p class="muted small">${S.rulesOld && S.rulesOld.cv ? 'Publish the new database rules to choose this.' : 'Loading…'}</p>`}` : `<h3 class="sec">Templates</h3>${tpls.map(t => `<label class="tgl"><span><b>${esc(t.name)}</b></span><input type="checkbox" data-tpl="${esc(t.id)}" ${(a.templateIds || []).includes(t.id) ? 'checked' : ''}></label>`).join('') || '<p class="muted small">No templates yet.</p>'}`}`}
       <h3 class="sec">${adm ? 'Admin link' : 'Join link'}</h3>
       <p class="linkbox">${esc(link)}</p>
       <div class="row"><button type="button" class="btn ghost" data-act="copy-link">Copy link</button><button type="button" class="btn pink" data-act="share-link">Share</button></div>
@@ -666,6 +1267,7 @@ function readAE() {
   if (n) a.name = n.value.trim() || a.name;
   const m = $('#aeMax');
   if (m) a.maxDevices = Number(m.value) || 1;
+  if (a.role === 'client') readViews();
   if (a.role !== 'admin') a.templateIds = $$('#aeForm [data-tpl]').filter(x => x.checked).map(x => x.dataset.tpl);
 }
 function saveAE() {
@@ -675,18 +1277,21 @@ function saveAE() {
   if (S.accounts.some(x => x.id !== AE.id && x.name.toLowerCase() === a.name.toLowerCase())) { toast('Someone already has that name'); return; }
   const data = { name: a.name };
   if (a.role !== 'admin') { data.maxDevices = a.maxDevices; data.templateIds = a.templateIds; }
-  commit([{ op: 'update', path: `accounts/${AE.id}`, data }, { op: 'update', path: `joinCodes/${a.joinCode}`, data: { name: a.name } }], 'Could not save the account').catch(() => {});
+  const was = cvOf(AE.id), change = a.role === 'client' && S.cvLoaded && S.cv && stable((was && was.views) || {}) !== stable(AE.views);
+  if (change && !Object.keys(AE.views).length) { toast('Choose at least one template'); return; }
+  commit([{ op: 'update', path: `accounts/${AE.id}`, data }, { op: 'update', path: `joinCodes/${a.joinCode}`, data: { name: a.name } }].concat(change ? setViews(AE.id, clone(AE.views)) : []), 'Could not save the account').then(() => { if (change) planViews(0); }, () => {});
   const i = S.accounts.findIndex(x => x.id === AE.id);
   if (i >= 0) S.accounts[i] = Object.assign({}, S.accounts[i], data);
   AE = null;
   closePanel();
   show(S.view);
-  toast(`${a.name} saved`);
+  toast(change ? `${a.name} saved. Updating what they see…` : `${a.name} saved`, change ? { ms: 20000 } : null);
 }
 async function leaveAE() {
   readAE();
   const orig = S.accounts.find(x => x.id === (AE && AE.id));
-  const changed = AE && orig && (orig.name !== AE.a.name || orig.maxDevices !== AE.a.maxDevices || JSON.stringify(orig.templateIds || []) !== JSON.stringify(AE.a.templateIds || []));
+  const changed = AE && orig && (orig.name !== AE.a.name || orig.maxDevices !== AE.a.maxDevices || JSON.stringify(orig.templateIds || []) !== JSON.stringify(AE.a.templateIds || [])
+    || (AE.a.role === 'client' && S.cv && stable((cvOf(AE.id) || {}).views || {}) !== stable(AE.views)));
   if (changed && !(await confirmBox('Discard changes?', 'Your changes to this account will be lost.', 'Discard', true))) return;
   AE = null;
   closePanel();
@@ -736,20 +1341,30 @@ async function deleteHelper() {
     const ops = S.devices.filter(d => d.accountId === id).map(d => ({ op: 'delete', path: `devices/${d.id}` }));
     if (a.joinCode) ops.push({ op: 'delete', path: `joinCodes/${a.joinCode}` });
     ops.push({ op: 'delete', path: `accounts/${id}` });
-    try { await withTimeout(commit(ops, 'Could not delete the client'), 30000); } catch (e) { toast(`Could not delete ${nm}. Check the internet connection and try again.`); return; }
+    try {
+      await withTimeout(commit(ops.concat(S.cv ? setViews(id, null) : []), 'Could not delete the client'), 30000);
+      for (let rows; (rows = S.cv ? await withTimeout(Cloud.query(`clientViews/${id}/visits`, [], null, 400), 30000) : []).length;) await withTimeout(Cloud.batch(rows.map(r => ({ op: 'delete', path: copyPath(id, r.id) }))), 60000);
+    } catch (e) { toast(`Could not delete ${nm}. Check the internet connection and try again.`); return; }
     S.accounts = S.accounts.filter(x => x.id !== id);
     S.devices = S.devices.filter(d => d.accountId !== id);
     AE = null; closePanel(); show('team'); toast(`${nm} deleted`);
     return;
   }
   const unexported = async () => (await withTimeout(Cloud.query(`accounts/${id}/visits`, [['adminExportedAt', '==', null]], null, 50), 20000)).length;
-  let n;
+  const unbilled = async () => (await withTimeout(Cloud.query(`accounts/${id}/visits`, [['unbilled', '==', true]]), 20000)).filter(d => !d.data.billedAt && !skipWhy(d.data)).length;
+  let n, m;
   try {
     await withTimeout(Cloud.getFromServer(`accounts/${id}`), 15000); // must be online: the check has to see the server
+    await flagUnbilled();
     n = await unexported();
+    m = await unbilled();
   } catch (e) { toast('Deleting a helper needs an internet connection'); return; }
   if (n) {
     await modal({ title: 'Export first', html: `<p>${esc(nm)} has ${plural(n, 'visit')} not exported yet. Export ${n === 1 ? 'it' : 'them'} first, then delete ${esc(nm)}.</p>` });
+    return;
+  }
+  if (m) {
+    await modal({ title: 'Bill first', html: `<p>${esc(nm)} has ${plural(m, 'visit')} not billed yet. Bill ${m === 1 ? 'it' : 'them'} on Export › Billing first, then delete ${esc(nm)}.</p>` });
     return;
   }
   if (!(await confirmBox(`Delete ${nm}?`, `This removes ${nm}’s account, join link and phones, and all of ${nm}’s visits, photos and export history from Shelfie. Files you have already exported are not affected. A visit still waiting on ${nm}’s phone (not sent yet) will be lost. This cannot be undone.`, 'Delete', true))) return;
@@ -766,6 +1381,7 @@ async function deleteHelper() {
       }
     };
     for (const c of ['visits', 'photos', 'exports']) await sweep(`accounts/${id}/${c}`);
+    for (const c of cvList()) await sweep(`clientViews/${c.id}/visits`, [['accountId', '==', id]]);
     await sweep('serials', [['a', '==', id]]);
     const ops = S.devices.filter(d => d.accountId === id).map(d => ({ op: 'delete', path: `devices/${d.id}` }));
     if (a.joinCode) ops.push({ op: 'delete', path: `joinCodes/${a.joinCode}` });
@@ -858,7 +1474,7 @@ function openEntry(entryId, fromDraft) {
   const t = existing ? tpl(existing.templateId) : (fromDraft ? tpl(fromDraft.templateId) : tpl());
   if (!t) { toast(existing ? 'That visit’s template isn’t available on this phone' : 'No template to record with yet'); return; }
   if (!existing && isClient()) return; // a client never adds visits
-  F = { t, id: existing ? existing.id : null, isNew: !existing, locked: isClient() || !!(existing && existing.adminExportedAt), values: {}, newPhotos: {}, dirty: false, dtEdited: false, gps: null, gpsErr: null, gpsWatch: null, gpsWaiters: [], clock: null, exportedAt: existing ? exportedAt(existing) : null, entry: existing };
+  F = { t, id: existing ? existing.id : null, isNew: !existing, locked: isClient() || isLocked(existing), values: {}, newPhotos: {}, dirty: false, dtEdited: false, gps: null, gpsErr: null, gpsWatch: null, gpsWaiters: [], clock: null, exportedAt: existing ? exportedAt(existing) : null, entry: existing };
   if (existing) {
     F.values = clone(existing.values || {});
   } else if (fromDraft) {
@@ -912,9 +1528,9 @@ function formHTML() {
   }
   flush();
   const ro = F.locked;
-  const note = ro && isClient() ? '<p class="note">View only.</p>' : ro ? (isAdmin() ? `<p class="note">Exported on ${esc(fmtDT(F.exportedAt))}, so it can’t be changed. Make any corrections in the exported Excel file.</p>` : `<p class="note">Your admin collected this visit on ${esc(fmtDT(F.exportedAt))}, so it can’t be changed. If something is wrong, tell your admin.</p>`) : '';
+  const note = ro && isClient() ? '<p class="note">View only.</p>' : ro && e.billedAt ? `<p class="note">${isAdmin() ? `${e.adminExportedAt ? `Exported on ${esc(fmtDT(e.adminExportedAt))} and ${skipWhy(e) ? 'left out of the bill' : 'billed'}` : skipWhy(e) ? 'Left out of the bill' : 'Billed'} on ${esc(fmtDT(e.billedAt))}, so it can’t be changed. Make any corrections in the exported Excel files.` : `Your admin has ${e.adminExportedAt ? 'collected' : 'locked'} this visit, so it can’t be changed. If something is wrong, tell your admin.`}</p>` : ro ? (isAdmin() ? `<p class="note">Exported on ${esc(fmtDT(F.exportedAt))}, so it can’t be changed. Make any corrections in the exported Excel file.</p>` : `<p class="note">Your admin collected this visit on ${esc(fmtDT(F.exportedAt))}, so it can’t be changed. If something is wrong, tell your admin.</p>`) : '';
   const canDelete = !F.isNew && !isClient() && (!ro || isAdmin());
-  return `<div class="pbar"><button type="button" data-act="form-cancel">${ro ? 'Close' : 'Cancel'}</button><h2>${F.isNew ? 'New visit' : ro ? (isClient() ? 'Visit' : isAdmin() ? 'Exported visit' : 'Collected visit') : 'Edit visit'}</h2>${ro ? '<span></span>' : '<button type="button" class="save" data-act="form-save">Save</button>'}</div>
+  return `<div class="pbar"><button type="button" data-act="form-cancel">${ro ? 'Close' : 'Cancel'}</button><h2>${F.isNew ? 'New visit' : ro ? (isClient() ? 'Visit' : e.adminExportedAt ? (isAdmin() ? 'Exported visit' : 'Collected visit') : isAdmin() ? 'Billed visit' : 'Locked visit') : 'Edit visit'}</h2>${ro ? '<span></span>' : '<button type="button" class="save" data-act="form-save">Save</button>'}</div>
     ${chips ? `<div class="strip">${chips}</div>` : ''}
     <div class="pbody"><div class="pin${ro ? ' ro' : ''}" id="form">${note}${body}
       ${ro ? '' : '<button type="button" class="btn pink wide" data-act="form-save" style="margin-top:18px">Save visit</button>'}
@@ -1237,7 +1853,7 @@ function removePhoto(fid, i) {
   renderPhotoField(fid);
 }
 // Photo records to write or delete when a visit is saved (or deleted). A helper can't delete a photo
-// the admin already exported; it stays until the 30-day photo clean-up removes it.
+// the admin already exported; it stays until its visit is cleared.
 function photoOps(e, t, oldVals, oldEntry) {
   const out = new Set(isAdmin() ? [] : ((oldEntry && oldEntry.photosOut) || []));
   const fresh = (F && F.newPhotos) || {};
@@ -1273,11 +1889,7 @@ async function buildZip(t, entries, zipName, opts) {
   const seen = {}, files = [], photoIds = [], rows = [];
   for (const e of list) {
     const row = cols.map(f => cellFor(f, e.values[f.id]));
-    const d = new Date(whenOf(t, e));
-    const store = String(entryTitle(t, e)).replace(/[\\/:*?"<>|\s]+/g, '-').replace(/^-+|-+$/g, '') || 'visit';
-    let base = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${store}`;
-    seen[base] = (seen[base] || 0) + 1;
-    if (seen[base] > 1) base += String.fromCharCode(96 + seen[base]); // same store again that day: b, c, …
+    const base = photoBase(t, e, seen);
     let k = 0;
     for (const f of pf) {
       const ps = photoList(e.values[f.id]), caps = [];
@@ -1299,25 +1911,139 @@ async function buildZip(t, entries, zipName, opts) {
   }
   const xlsx = XLSXLite.build({ sheetName: XLSXLite.safeSheetName(t.sheetName || t.name), headers, rows });
   if (opts && opts.namesOnly) return { file: new File([xlsx], zipName, { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), photoIds: [], photoCount: 0 };
+  if (opts && opts.parts) return { parts: [{ name: `visit-details_${opts.parts}.xlsx`, data: xlsx }].concat(files), photoIds, photoCount: files.length };
   const zip = XLSXLite.zip([{ name: 'visit-details.xlsx', data: xlsx }].concat(files));
   return { file: new File([zip], zipName, { type: 'application/zip' }), photoIds, photoCount: files.length };
 }
-// Admin, about once a day: deletes visits exported more than 30 days ago, together with their photos,
-// their scanned serial ranges (used by the duplicate check) and that old export history.
-const KEEP_DAYS = 30, PHOTO_DAYS = 30;
+// What belongs to a visit besides the visit: its photos and its scanned ranges.
+function visitPics(v) {
+  const pics = new Set(v.photosOut || []);
+  photoFields(tpl(v.templateId) || { fields: [] }).forEach(f => photoList(v.values && v.values[f.id]).forEach(p => pics.add(p.id)));
+  return [...pics];
+}
+const visitExtras = v => visitPics(v).map(id => ({ op: 'delete', path: photoPath(v.accountId, id) })).concat([...rangesOf(tpl(v.templateId), v.values)].map(r => ({ op: 'delete', path: `serials/${v.id}_${r}` })));
+function spaceNote(list) { // a stored photo is usually 100 to 300 KB
+  const n = list.reduce((s, v) => s + visitPics(v).length, 0);
+  return `${plural(list.length, 'visit')} · ${plural(n, 'photo')}${n >= 5 ? ` · roughly ${Math.max(1, Math.round(n * 0.2))} MB` : ''}`;
+}
+/* ---------------- deleting for good (admin) ---------------- */
+// Everything stored for these visits, the visit itself last, so a stopped run can simply be done again.
+const visitGone = v => visitExtras(v).concat(cvList().map(c => ({ op: 'delete', path: copyPath(c.id, v.id) })), [{ op: 'delete', path: visitPath(v) }]);
+async function everyVisit(filters) { // straight from the database, never from this phone's copy
+  const out = [];
+  for (const a of (await withTimeout(Cloud.queryLive('accounts', []), 20000)).filter(x => x.data.role !== 'client')) {
+    (await withTimeout(Cloud.queryLive(`accounts/${a.id}/visits`, filters), 60000)).forEach(d => out.push(Object.assign({}, d.data, { id: d.id, accountId: a.id })));
+  }
+  return out;
+}
+async function wipeVisits(list) {
+  await runOps([].concat(...list.map(visitGone)));
+  const gone = new Set(list.map(v => v.id)), ops = [];
+  for (const acc of new Set(list.map(v => v.accountId))) { // payment exports with nothing left in them
+    for (const x of await withTimeout(Cloud.queryLive(`accounts/${acc}/exports`, []), 30000)) {
+      const ids = x.data.visitIds || [];
+      if (!ids.some(id => gone.has(id))) continue;
+      if (ids.every(id => gone.has(id)) || !(await withTimeout(Cloud.queryLive(`accounts/${acc}/visits`, [['adminExportId', '==', x.id]]), 30000)).length) ops.push({ op: 'delete', path: `accounts/${acc}/exports/${x.id}` });
+    }
+  }
+  await runOps(ops);
+  S.oldUnbilled = (S.oldUnbilled || []).filter(u => !gone.has(u.id));
+  LS.set('oldUnbilled', S.oldUnbilled);
+}
+// A last check that needs a tick before the red button works.
+async function sureBox(title, html, tick, label) {
+  const r = await modal({
+    title, html: `${html}<label class="vf" style="margin-top:10px"><input type="checkbox" id="sureTick"><span>${esc(tick)}</span></label><p class="err" id="sureErr"></p>`,
+    buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label, danger: true }],
+    validate: (id, d) => { if (id !== 'ok' || $('#sureTick', d).checked) return true; $('#sureErr', d).textContent = 'Tick the box first.'; return false; }
+  });
+  return r.id === 'ok';
+}
+const isOpen = (v, t) => !v.adminExportedAt || (!v.billedAt && !skipWhy(v, t)); // still to be paid or billed
+
+async function wipeTemplate(id) {
+  const t = S.templates.find(x => x.id === id);
+  if (!t || !t.archived || S.wiping) return;
+  if (!S.billsLoaded) { toast('Still loading. Try again in a moment.'); return; }
+  S.wiping = true;
+  try {
+    toast('Checking…', { ms: 60000 });
+    let list = await everyVisit([['templateId', '==', id]]);
+    const open = list.filter(v => isOpen(v, t));
+    toast('Checked', { ms: 800 });
+    if (open.length) {
+      const pay = open.filter(v => !v.adminExportedAt).length, bill = open.length - pay;
+      await modal({ title: 'Not yet', html: `<p>${plural(open.length, 'visit')} made with ${esc(t.name)} ${open.length === 1 ? 'isn’t' : 'aren’t'} finished: ${[pay && `${pay} not exported for payment`, bill && `${bill} not billed`].filter(Boolean).join(', ')}.</p><p class="muted small">Finish them on the Export tab, then delete the template. If they were only tests, tap <b>Bring back</b>, delete those visits on the Visits tab, and remove the template again.</p>` });
+      return;
+    }
+    const n = list.length;
+    if (!(await sureBox(`Delete ${t.name} for good?`, `<p>${n ? `This deletes the template and the <b>${plural(n, 'visit')}</b> made with it, for everyone.` : 'No visits use this template. Only the template is deleted.'} It can’t be brought back.</p>`, n ? 'I have saved my payment and billing files' : `I will never need ${t.name} again`, 'Delete for good'))) return;
+    toast(`Deleting ${t.name}…`, { ms: 120000 });
+    list = await everyVisit([['templateId', '==', id]]);
+    if (list.some(v => isOpen(v, t))) { toast('A new visit just arrived for this template. Nothing was deleted.', { ms: 6000 }); return; }
+    if (list.length) await wipeVisits(list);
+    const ops = [{ op: 'delete', path: `templates/${id}` }], cv = await withTimeout(Cloud.getFromServer('config/clientViews'), 15000);
+    if (cv && cv.list.some(c => c.views[id])) {
+      cv.list.forEach(c => { if (c.views[id]) { delete c.views[id]; ops.push({ op: 'delete', path: `clientViews/${c.id}/templates/${id}` }); } });
+      ops.push({ op: 'set', path: 'config/clientViews', data: cv });
+      S.cv = cv;
+    }
+    S.accounts.filter(a => (a.templateIds || []).includes(id)).forEach(a => ops.push({ op: 'update', path: `accounts/${a.id}`, data: { templateIds: a.templateIds.filter(x => x !== id) } }));
+    await withTimeout(Cloud.batch(ops), 30000);
+    S.templates = S.templates.filter(x => x.id !== id);
+    show(S.view);
+    toast(`${t.name} deleted`);
+  } catch (e) { console.warn('wipe', e); toast('Could not finish. Check the internet connection, then tap Delete again.', { ms: 6000 }); } finally { S.wiping = false; }
+}
+
+// Settings › Free up space: visits that are both exported for payment and billed, by month.
+async function freeSpace() {
+  if (!isAdmin() || S.wiping) return;
+  S.wiping = true;
+  try {
+    toast('Checking…', { ms: 60000 });
+    const list = (await everyVisit([['billedAt', '>', 0]])).filter(v => v.adminExportedAt), months = {};
+    toast('Checked', { ms: 800 });
+    if (!list.length) { await modal({ title: 'Nothing to clear', html: '<p>No visits are both exported for payment and marked as billed. Only those can be cleared.</p>' }); return; }
+    list.forEach(v => { const t = tpl(v.templateId), k = dayKey(t ? whenOf(t, v) : v.createdAt).slice(0, 7); (months[k] || (months[k] = [])).push(v); });
+    const keys = Object.keys(months).sort();
+    const r = await modal({
+      title: 'Free up space', html: `<p class="muted small">Only visits that are both exported for payment and marked as billed are listed. Everything else is kept. Tick the months to clear.</p>
+        ${keys.map(k => `<label class="vf"><input type="checkbox" data-mo="${k}"><span>${esc(spanLabel(monthOf(k + '-01').from, monthOf(k + '-01').to))}<small>${esc(spaceNote(months[k]))}</small></span></label>`).join('')}<p class="err" id="fsErr"></p>`,
+      buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label: 'Next', primary: true }],
+      validate: (id, d) => { if (id !== 'ok' || $$('[data-mo]', d).some(x => x.checked)) return true; $('#fsErr', d).textContent = 'Tick at least one month.'; return false; }
+    });
+    if (r.id !== 'ok') return;
+    const pick = $$('[data-mo]', r.el).filter(x => x.checked).map(x => x.dataset.mo), out = [].concat(...pick.map(k => months[k]));
+    if (!(await sureBox(`Delete ${plural(out.length, 'visit')} for good?`, `<p><b>${esc(pick.map(k => spanLabel(monthOf(k + '-01').from, monthOf(k + '-01').to)).join(', '))}</b> · ${esc(spaceNote(out))}</p><p>They disappear for you, your helpers and your clients. You can’t make their payment or billing files again. This can’t be undone.</p>`, 'I have saved my payment and billing files', 'Delete for good'))) return;
+    toast(`Deleting ${plural(out.length, 'visit')}…`, { ms: 120000 });
+    await wipeVisits(out);
+    const gone = new Set(out.map(v => v.id));
+    S.entries = S.entries.filter(e => !gone.has(e.id));
+    show(S.view);
+    toast(`${plural(out.length, 'visit')} deleted`);
+  } catch (e) { console.warn('free', e); toast('Could not finish. Check the internet connection, then try again.', { ms: 6000 }); } finally { S.wiping = false; }
+}
+
+// Admin, about once a day: deletes visits that have been both exported and billed for 30 days, together
+// with their photos and scanned serial ranges, and export history older than 30 days.
+const KEEP_DAYS = 30;
 async function cleanupExported() {
-  if (!isAdmin() || Date.now() - LS.get('lastCleanup', 0) < 864e5) return;
-  LS.set('lastCleanup', Date.now());
-  const now = Date.now(), cut = now - KEEP_DAYS * 864e5, photoCut = now - PHOTO_DAYS * 864e5;
-  const q = (coll, filters) => withTimeout(Cloud.query(coll, filters, null, 400), 20000);
-  for (const a of S.accounts.filter(x => x.role !== 'client')) {
+  if (!isAdmin()) return;
+  const now = Date.now();
+  await refreshUnbilled(20 * 3600e3);
+  if (now - LS.get('lastCleanup', 0) < 864e5) return;
+  LS.set('lastCleanup', now);
+  if (S.billsLoaded) { try { await finishSkipped(); } catch (e) { /* tried again next time */ } }
+  const cut = now - KEEP_DAYS * 864e5;
+  const q = (coll, filters) => withTimeout(Cloud.query(coll, filters, null, 2000), 30000);
+  for (const a of people()) {
     try {
       const ops = [];
-      for (const v of await q(`accounts/${a.id}/visits`, [['adminExportedAt', '<=', cut]])) {
-        rangesOf(tpl(v.data.templateId), v.data.values).forEach(r => ops.push({ op: 'delete', path: `serials/${v.id}_${r}` }));
-        ops.push({ op: 'delete', path: `accounts/${a.id}/visits/${v.id}` });
+      for (const v of await q(`accounts/${a.id}/visits`, [['billedAt', '<=', cut]])) {
+        if (!v.data.adminExportedAt || v.data.adminExportedAt > cut) continue; // billed, but not paid for 30 days yet
+        ops.push(...visitGone(Object.assign({}, v.data, { id: v.id, accountId: a.id })));
       }
-      (await q(`accounts/${a.id}/photos`, [['adminExportedAt', '<=', photoCut]])).forEach(r => ops.push({ op: 'delete', path: photoPath(a.id, r.id) }));
       (await q(`accounts/${a.id}/exports`, [['at', '<=', cut]])).forEach(r => ops.push({ op: 'delete', path: `accounts/${a.id}/exports/${r.id}` }));
       if (ops.length) await commit(ops, 'Could not clear old visits');
     } catch (e) { /* tried again next time */ }
@@ -1414,9 +2140,9 @@ function onFormInput(e) {
 async function exportedMeanwhile() {
   if (!F || F.isNew) return false;
   const live = S.entries.find(x => x.id === F.id);
-  if (live && !live.adminExportedAt) return false;
+  if (live && !isLocked(live)) return false;
   F.saving = false;
-  await modal({ title: isAdmin() ? 'Already exported' : 'Already collected', html: `<p>${isAdmin() ? 'This visit was exported while it was open, so it can’t be changed. Make any corrections in the exported Excel file.' : 'Your admin collected this visit while you had it open, so your change wasn’t saved. Tell your admin what needs changing.'}</p>` });
+  await modal({ title: isAdmin() ? 'Already exported' : 'Already collected', html: `<p>${isAdmin() ? 'This visit was exported or billed while it was open, so it can’t be changed. Make any corrections in the exported Excel file.' : 'Your admin collected this visit while you had it open, so your change wasn’t saved. Tell your admin what needs changing.'}</p>` });
   endForm();
   return true;
 }
@@ -1467,7 +2193,9 @@ async function saveEntry() {
   }
   delete e.pending;
   if (await exportedMeanwhile()) return;
-  commit(photoOps(e, t, oldVals, F.entry).concat([{ op: 'set', path: visitPath(e), data: visitDoc(e) }], serialOps(e, t, oldVals)), 'Could not save the visit').catch(() => {});
+  e.cv = S.cv ? S.cv.v : null;
+  commit(photoOps(e, t, oldVals, F.entry).concat([{ op: 'set', path: visitPath(e), data: visitDoc(e) }], serialOps(e, t, oldVals)), 'Could not save the visit').then(() => reportSent(0), () => {});
+  sendCopies(clone(e));
   e.pending = true;
   const i = S.entries.findIndex(x => x.id === e.id);
   if (i >= 0) S.entries[i] = e; else S.entries.push(e);
@@ -1483,8 +2211,8 @@ async function saveEntry() {
 }
 function visitDoc(e) {
   const d = {};
-  ['accountId', 'templateId', 'code', 'values', 'createdAt', 'updatedAt', 'day', 'by', 'adminExportedAt', 'selfExportedAt', 'adminExportId', 'selfExportId', 'reExport'].forEach(k => { d[k] = e[k] === undefined ? null : e[k]; });
-  d.photosOut = Array.isArray(e.photosOut) ? e.photosOut : []; // photos the admin has exported (kept until the 30-day photo clean-up)
+  ['accountId', 'templateId', 'code', 'values', 'createdAt', 'updatedAt', 'day', 'by', 'adminExportedAt', 'selfExportedAt', 'adminExportId', 'selfExportId', 'reExport', 'billedAt', 'cv'].forEach(k => { d[k] = e[k] === undefined ? null : e[k]; });
+  d.photosOut = Array.isArray(e.photosOut) ? e.photosOut : []; // photos the admin has exported (kept until the visit is cleared)
   if (!d.day) d.day = dayKey(d.createdAt || Date.now());
   return d;
 }
@@ -1528,12 +2256,13 @@ async function deleteEntry() {
   if (!F || F.isNew) return;
   const e = S.entries.find(x => x.id === F.id);
   if (!e) return endForm();
-  if (!isAdmin() && e.adminExportedAt) { toast('Your admin has already collected this visit, so it can’t be deleted'); return; }
+  if (!isAdmin() && isLocked(e)) { toast(e.adminExportedAt ? 'Your admin has already collected this visit, so it can’t be deleted' : 'This visit is locked, so it can’t be deleted'); return; }
   const other = isAdmin() && e.accountId !== myAcc();
-  const already = e.adminExportedAt ? ' It stays in the files you already exported.' : '';
+  const already = isLocked(e) ? ` It stays in the files you already exported.${isAdmin() && !e.billedAt && !skipWhy(e) ? ' It hasn’t been billed yet, so it will be missing from your bill.' : ''}` : '';
   if (!(await confirmBox('Delete this visit?', (other ? `This deletes ${accName(e.accountId)}'s visit and its photos for everyone. This cannot be undone.` : 'It and its photos are removed for everyone on this account. This cannot be undone.') + already, 'Delete', true))) return;
   const tt = tpl(e.templateId);
-  commit(photoOps(Object.assign({}, e, { values: {} }), tt, e.values, e).concat([{ op: 'delete', path: visitPath(e) }], serialOps(Object.assign({}, e, { values: {} }), tt, e.values)), 'Could not delete the visit').catch(() => {});
+  commit(photoOps(Object.assign({}, e, { values: {} }), tt, e.values, e).concat([{ op: 'delete', path: visitPath(e) }], serialOps(Object.assign({}, e, { values: {} }), tt, e.values)), 'Could not delete the visit').then(() => reportSent(0), () => {});
+  sendCopies(e, true);
   S.entries = S.entries.filter(x => x.id !== e.id);
   Object.keys(VQ).forEach(k => { VQ[k] = VQ[k].filter(x => x.id !== e.id); });
   endForm();
@@ -2084,25 +2813,30 @@ function makeFile(t, entries, fileName) {
   return new File([bytes], name, { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
 }
 const safeName = s => String(s || '').replace(/[^A-Za-z0-9 _.-]+/g, '').trim().replace(/\s+/g, '_') || 'Helper';
-async function doAdminExport(groups, forceDownload) {
+// run: everyone in one ZIP, a folder for each person; otherwise one person's ZIP.
+async function doAdminExport(groups, forceDownload, run) {
   if (!groups.length) return;
-  const stamp = fileStamp(), used = new Set(), zips = [];
+  const stamp = fileStamp(), used = new Set(), zips = [], zipName = run ? runName(stamp) : null, parts = [];
   toast(`Collecting photos for ${plural(groups.length, 'file')}…`, { ms: 30000 });
   for (const g of groups) {
-    let base = `Shelfie_${safeName(g.acc.name)}_${stamp}`, k = 2;
-    while (used.has(base)) base = `Shelfie_${safeName(g.acc.name)}_${stamp}_${k++}`;
-    used.add(base);
+    let who = safeName(g.acc.name), k = 2;
+    if (groups.some(x => x !== g && x.acc.id === g.acc.id)) who += `_${safeName(g.t.name)}`; // one person, two templates
+    const first = who;
+    while (used.has(who.toLowerCase())) who = `${first}_${k++}`;
+    used.add(who.toLowerCase());
+    const base = `Shelfie_${who}_${stamp}`;
     try {
-      const z = await withTimeout(buildZip(g.t, g.fresh, base + '.zip'), 120000);
-      Object.assign(g, { fileName: base + '.zip', photoIds: z.photoIds, photoCount: z.photoCount });
-      zips.push(z.file);
+      const z = await withTimeout(buildZip(g.t, g.fresh, base + '.zip', run ? { parts: who } : null), 120000);
+      Object.assign(g, { fileName: base + '.zip', photoIds: z.photoIds, photoCount: z.photoCount, run: zipName });
+      if (run) z.parts.forEach(p => parts.push({ name: `${zipName}/${who}/${p.name}`, data: p.data })); else zips.push(z.file);
     } catch (e) { toast('Could not collect the photos. Check the internet connection and try again.'); return; }
   }
+  if (run) zips.push(new File([XLSXLite.zip(parts)], zipName + '.zip', { type: 'application/zip' }));
   const visits = groups.reduce((s, g) => s + g.fresh.length, 0), photos = groups.reduce((s, g) => s + g.photoCount, 0);
   let sharing = null;
   const r = await modal({
     title: 'Export ready',
-    html: `<p>${plural(zips.length, 'file')} · ${plural(visits, 'visit')} · ${plural(photos, 'photo')}</p><p class="muted small">Each ZIP holds visit-details.xlsx and a photos folder. After unzipping on a computer, the photo names in Excel open the photos.</p>`,
+    html: `<p>${plural(new Set(groups.map(g => g.acc.id)).size, 'person', 'people')} · ${plural(visits, 'visit')} · ${plural(photos, 'photo')}</p><p class="muted small">${run ? 'One ZIP with a folder for each person: their Excel file and a photos folder.' : 'The ZIP holds visit-details.xlsx and a photos folder.'} After unzipping on a computer, the photo names in Excel open the photos.</p>`,
     buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label: forceDownload ? 'Save files' : 'Share', primary: true }],
     // share straight from the tap: phones only allow sharing right after a tap
     validate: id => { if (id === 'ok') sharing = shareFiles(zips, forceDownload); return true; }
@@ -2119,13 +2853,13 @@ function markExported(by, groups) {
   let n = 0;
   groups.forEach(g => {
     const id = uid('x_');
-    const rec = { by, at, templateId: g.t.id, visitIds: g.fresh.map(e => e.id), count: g.fresh.length, fileName: g.fileName };
+    const rec = { by, at, templateId: g.t.id, visitIds: g.fresh.map(e => e.id), count: g.fresh.length, fileName: g.fileName, run: g.run || null };
     ops.push({ op: 'set', path: `accounts/${g.acc.id}/exports/${id}`, data: rec });
     S.exports.push(Object.assign({ id, accountId: g.acc.id }, rec));
     const outBy = {};
     (g.photoIds || []).forEach(p => { (outBy[p.visit] = outBy[p.visit] || []).push(p.id); });
     g.fresh.forEach(e => {
-      const patch = { adminExportedAt: at, adminExportId: id, reExport: false, photosOut: [...new Set(((e.photosOut) || []).concat(outBy[e.id] || []))] };
+      const patch = { adminExportedAt: at, adminExportId: id, reExport: false, unbilled: !e.billedAt, photosOut: [...new Set(((e.photosOut) || []).concat(outBy[e.id] || []))] };
       ops.push({ op: 'update', path: visitPath(e), data: patch });
       const live = S.entries.find(x => x.id === e.id);
       if (live) Object.assign(live, patch);
@@ -2139,21 +2873,36 @@ function markExported(by, groups) {
 }
 
 async function reshare(xid) {
-  const x = S.exports.find(q => q.id === xid);
-  const t = x && tpl(x.templateId);
+  const x = S.exports.find(q => q.id === xid), t = x && tpl(x.templateId);
   if (!x || !t) { toast('That template is no longer available'); return; }
   toast('Rebuilding the file…', { ms: 30000 });
-  const have = new Map(S.entries.map(e => [e.id, e]));
-  const list = [];
-  for (const id of x.visitIds) {
-    if (have.has(id)) { list.push(have.get(id)); continue; }
-    try { const d = await Cloud.get(`accounts/${x.accountId}/visits/${id}`); if (d) list.push(Object.assign({ id, accountId: x.accountId }, d)); } catch (e) { /* skip */ }
-  }
+  const list = await visitsOf(x);
   if (!list.length) { toast('Those visits are no longer in the database'); return; }
   let z;
   try { z = await buildZip(t, list, x.fileName); } catch (e) { toast('Could not collect the photos. Check the internet connection.'); return; }
-  await modal({ title: 'File ready', html: `<p>${esc(x.fileName)} · ${plural(list.length, 'visit')} · ${plural(z.photoCount, 'photo')}</p><p class="muted small">Photos that are no longer stored show as “(cleared)”.</p>`, buttons: [{ id: 'cancel', label: 'Close' }, { id: 'ok', label: 'Share', primary: true }],
-    validate: id => { if (id === 'ok') shareFiles([z.file]); return true; } });
+  againReady(z.file, list.length, z.photoCount);
+}
+async function reshareRun(run) {
+  const xs = S.exports.filter(x => x.run === run), parts = [];
+  let n = 0, photos = 0;
+  toast('Rebuilding the file…', { ms: 60000 });
+  for (const x of xs) {
+    const t = tpl(x.templateId), list = t ? await visitsOf(x) : [];
+    if (!list.length) continue;
+    const who = x.fileName.replace(/^Shelfie_/, '').replace(/_\d{4}-\d\d-\d\d_\d{4}\.zip$/, '');
+    try {
+      const z = await buildZip(t, list, x.fileName, { parts: who });
+      z.parts.forEach(p => parts.push({ name: `${run}/${who}/${p.name}`, data: p.data }));
+      n += list.length; photos += z.photoCount;
+    } catch (e) { toast('Could not collect the photos. Check the internet connection.'); return; }
+  }
+  if (!parts.length) { toast('Those visits are no longer in the database'); return; }
+  againReady(new File([XLSXLite.zip(parts)], run + '.zip', { type: 'application/zip' }), n, photos);
+}
+async function againReady(file, n, photos) {
+  toast('Ready', { ms: 1000 });
+  await modal({ title: 'File ready', html: `<p>${esc(file.name)} · ${plural(n, 'visit')} · ${plural(photos, 'photo')}</p><p class="muted small">Photos that are no longer stored show as “(cleared)”.</p>`, buttons: [{ id: 'cancel', label: 'Close' }, { id: 'ok', label: 'Share', primary: true }],
+    validate: id => { if (id === 'ok') shareFiles([file]); return true; } });
 }
 
 /* ---------------- templates ---------------- */
@@ -2345,7 +3094,7 @@ async function saveTE() {
   if (!t.name) { toast('Give the template a name'); $('#teName').focus(); return; }
   t.sheetName = XLSXLite.safeSheetName(String(t.sheetName || '').trim() || t.name);
   if (!exportCols(t).length) { toast('Add at least one field'); return; }
-  commit([{ op: 'set', path: `templates/${t.id}`, data: t }], 'Could not save the template').catch(() => {});
+  commit([{ op: 'set', path: `templates/${t.id}`, data: t }].concat(cvTplOps(t)), 'Could not save the template').catch(() => {});
   const i = S.templates.findIndex(x => x.id === t.id);
   if (i >= 0) S.templates[i] = t; else S.templates.push(t);
   const wasNew = TE.isNew;
@@ -2366,7 +3115,7 @@ async function deleteTE() {
   if (liveTemplates().length <= 1) { toast('Keep at least one template'); return; }
   const users = S.accounts.filter(a => (a.templateIds || []).includes(t.id));
   if (!(await confirmBox(`Remove ${t.name}?`, `${users.length ? `${users.map(a => a.name).join(', ')} will stop seeing it. ` : ''}Visits made with it are kept and can still be exported. You can bring it back from the Templates tab.`, 'Remove', true))) return;
-  const ops = [{ op: 'update', path: `templates/${t.id}`, data: { archived: true } }];
+  const ops = [{ op: 'update', path: `templates/${t.id}`, data: { archived: true } }].concat(cvTplOps(Object.assign({}, tpl(t.id) || t, { archived: true })));
   users.forEach(a => ops.push({ op: 'update', path: `accounts/${a.id}`, data: { templateIds: (a.templateIds || []).filter(x => x !== t.id) } }));
   commit(ops, 'Could not remove the template').catch(() => {});
   const live = S.templates.find(x => x.id === t.id);
@@ -2378,8 +3127,8 @@ async function deleteTE() {
   toast('Template removed');
 }
 function restoreTemplate(id) {
-  commit([{ op: 'update', path: `templates/${id}`, data: { archived: false } }], 'Could not bring the template back').catch(() => {});
   const t = S.templates.find(x => x.id === id);
+  commit([{ op: 'update', path: `templates/${id}`, data: { archived: false } }].concat(t ? cvTplOps(Object.assign({}, t, { archived: false })) : []), 'Could not bring the template back').catch(() => {});
   if (t) t.archived = false;
   show(S.view);
   toast('Template is back. Give it to helpers on the Team tab.');
@@ -2497,14 +3246,26 @@ const ACTIONS = {
   },
   gps: () => gpsChipTap(),
   dt: el => editDateTime(el.dataset.fid),
-  'export-all': () => doAdminExport(adminGroups(), false),
-  'export-all-dl': () => doAdminExport(adminGroups(), true),
-  'export-one': el => doAdminExport(adminGroups().filter(g => g.acc.id === el.dataset.acc && g.t.id === el.dataset.tid), false),
+  'ex-tab': el => { S.exTab = el.dataset.tab; VIEWS.export(); },
+  'go-bill': () => { S.exTab = 'bill'; show('export'); window.scrollTo(0, 0); },
+  'pay-to': el => { S.payTo = el.dataset.to || null; $('#payTo').value = S.payTo || ''; payRefresh(); },
+  'bill-span': el => { S.bx = el.dataset.k === 'last' ? monthSpan(1) : { from: monthSpan(0).from, to: dayKey(Date.now()) }; $('#bxF').value = S.bx.from; $('#bxT').value = S.bx.to; readBill(); },
+  'bill-make': el => makeBill(el.dataset.from ? { from: el.dataset.from, to: el.dataset.to } : null),
+  'bill-late': () => makeBill(null, billGaps().late.map(u => ({ id: u.id, accountId: u.accountId }))),
+  'bill-mark': () => markBilled(),
+  'bill-skip': () => editSkip(),
+  'bill-drop': () => { LS.set('billFile', null); VIEWS.export(); },
+  'reshare-run': el => reshareRun(el.dataset.id),
+  'export-all': () => doAdminExport(adminGroups(S.payTo), false, true),
+  'export-all-dl': () => doAdminExport(adminGroups(S.payTo), true, true),
+  'export-one': el => doAdminExport(adminGroups(S.payTo).filter(g => g.acc.id === el.dataset.acc && g.t.id === el.dataset.tid), false),
   reshare: el => reshare(el.dataset.id),
   'edit-tpl': el => openTemplateEditor(tpl(el.dataset.id), false),
   'new-tpl': () => newTemplate(),
   'import-tpl': () => { S.fileMode = 'template'; $('#fileIn').value = ''; $('#fileIn').click(); },
   'restore-tpl': el => restoreTemplate(el.dataset.id),
+  'wipe-tpl': el => wipeTemplate(el.dataset.id),
+  'free-space': () => freeSpace(),
   'te-cancel': () => leaveTE(),
   'te-save': () => saveTE(),
   'te-field': el => editField(Number(el.dataset.i)),
@@ -2529,6 +3290,7 @@ const ACTIONS = {
   'remove-dev': el => removeDevice(el.dataset.id),
   'toggle-acc': () => toggleAccount(),
   'add-client': () => addClient(),
+  'view-fields': el => { readAE(); chooseFields(el.dataset.tid); },
   'client-export': () => clientExport(),
   'delete-acc': () => deleteHelper(),
   'toggle-off': () => { S.showOff = !S.showOff; VIEWS.team(); },
@@ -2580,6 +3342,9 @@ function bind() {
   });
   document.addEventListener('change', e => {
     if (e.target.closest && e.target.closest('#cxForm')) { readCX(); return; }
+    if (e.target.dataset && e.target.dataset.vtpl) { readAE(); renderAE(); return; }
+    if (e.target.id === 'payTo') { S.payTo = e.target.value || null; payRefresh(); return; }
+    if (e.target.closest && e.target.closest('#bxForm')) { readBill(); return; }
     if (e.target.dataset && e.target.dataset.set) {
       const s = settings();
       s[e.target.dataset.set] = e.target.checked;
@@ -2624,6 +3389,7 @@ function bind() {
     $('#scZoom').textContent = SC.zoom > 1 ? '1×' : '2×';
   });
   document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) reportSent(60000);
     if (document.hidden && F && F.isNew && F.dirty) saveDraft(true); // e.g. while the camera app is open
     if ($('#scanner').hidden) return;
     if (document.hidden) { SC.running = false; clearTimeout(SC.timer); stopCamera(); }
@@ -2665,7 +3431,8 @@ function stopData() {
   Object.keys(VQ).forEach(k => delete VQ[k]);
   Object.keys(EXQ).forEach(k => delete EXQ[k]);
   Object.keys(TQ).forEach(k => delete TQ[k]);
-  S.entries = []; S.exports = []; S.templates = []; S.devices = []; S.accounts = []; S.peopleDoc = null; S.accountsLive = false;
+  S.entries = []; S.exports = []; S.templates = []; S.devices = []; S.accounts = []; S.peopleDoc = null; S.accountsLive = false; S.bills = []; S.billSkip = null; S.billsLoaded = false; S.rulesOld = null; S.oldUnbilled = null;
+  clearTimeout(S.cvTimer); S.cv = null; S.cvLoaded = false; S.cvMine = false; S.cvWaited = false; S.cvDone = new Map();
   S.started = false;
 }
 const onListenError = err => console.warn('listener', err && err.code, err);
@@ -2673,6 +3440,7 @@ function mergeVisits() {
   const m = new Map();
   Object.values(VQ).forEach(arr => arr.forEach(e => { const p = m.get(e.id); if (!p || (e.updatedAt || 0) >= (p.updatedAt || 0)) m.set(e.id, e); }));
   S.entries = [...m.values()];
+  if (isAdmin()) planViews(2000); // client copies of visits from other phones
   scheduleRender();
 }
 function listenVisits(acc) {
@@ -2720,10 +3488,16 @@ function startAdmin() {
     S.accounts.forEach(a => { if (a.role !== 'client' && !L.has(`v:${a.id}:recent`)) listenVisits(a.id); });
     [...L.keys()].filter(k => k.startsWith('v:') && k.endsWith(':recent')).map(k => k.split(':')[1]).forEach(id => { if (!ids.has(id)) unlistenVisits(id); });
     if (S.person !== 'all' && !ids.has(S.person)) S.person = 'all';
-    if (!S.cleanupTimer) S.cleanupTimer = setTimeout(cleanupExported, 20000); // clears visits and photos exported 60+ days ago
+    if (!S.cleanupTimer) S.cleanupTimer = setTimeout(cleanupExported, 20000);
     scheduleRender();
   }, onListenError));
   listen('people', () => Cloud.listenDoc('config/people', d => { S.peopleDoc = d || { list: [] }; syncPeople(); }, onListenError));
+  listen('bills', () => Cloud.listenQuery('bills', [], docs => {
+    S.bills = docs.filter(d => d.id !== 'settings').map(d => Object.assign({}, d.data, { id: d.id })); S.billsLoaded = true;
+    S.billSkip = (docs.find(d => d.id === 'settings') || {}).data || null; S.rulesOld = Object.assign({}, S.rulesOld, { bills: false });
+    scheduleRender();
+  }, err => { if (err && err.code === 'permission-denied') { S.rulesOld = Object.assign({}, S.rulesOld, { bills: true }); scheduleRender(); } onListenError(err); }));
+  listen('cv', () => Cloud.listenDoc('config/clientViews', onViews, err => { if (err && err.code === 'permission-denied') { S.rulesOld = Object.assign({}, S.rulesOld, { cv: true }); scheduleRender(); } onListenError(err); }));
   listen('devices', () => Cloud.listenQuery('devices', [], docs => { S.devices = docs.map(d => Object.assign({}, d.data, { id: d.id })); scheduleRender(); }, onListenError));
   listen('templates', () => Cloud.listenQuery('templates', [], (docs, meta) => {
     S.templates = docs.map(d => Object.assign({}, d.data, { id: d.id }));
@@ -2774,16 +3548,17 @@ function syncPeople() {
 function startClient() {
   listen('people', () => Cloud.listenDoc('config/people', d => {
     S.accounts = ((d && d.list) || []).map(p => ({ id: p.id, name: p.name, role: p.role })).sort(accSort);
-    const ids = new Set(S.accounts.map(a => a.id));
-    S.accounts.forEach(a => { if (!L.has(`v:${a.id}:recent`)) listenVisits(a.id); });
-    [...L.keys()].filter(k => k.startsWith('v:') && k.endsWith(':recent')).map(k => k.split(':')[1]).forEach(id => { if (!ids.has(id)) unlistenVisits(id); });
-    if (S.person !== 'all' && !ids.has(S.person)) S.person = 'all';
+    if (S.person !== 'all' && !S.accounts.some(a => a.id === S.person)) S.person = 'all';
     scheduleRender();
   }, onListenError));
-  listen('templates', () => Cloud.listenQuery('templates', [], docs => { S.templates = docs.map(d => Object.assign({}, d.data, { id: d.id })); scheduleRender(); }, onListenError));
+  // only this client's own copies, which hold just what the admin chose to show
+  const mine = `clientViews/${myAcc()}`;
+  listen('templates', () => Cloud.listenQuery(`${mine}/templates`, [], docs => { S.templates = docs.map(d => Object.assign({}, d.data, { id: d.id })); scheduleRender(); }, onListenError));
+  listen('v:mine', () => Cloud.listenQuery(`${mine}/visits`, [['createdAt', '>=', Date.now() - 31 * 864e5]], docs => { VQ.mine = docs.map(d => Object.assign({}, d.data, { id: d.id })); mergeVisits(); }, onListenError));
 }
 function startHelper() {
   S.accounts = [S.me.account];
+  listen('cv', () => Cloud.listenDoc('config/clientViews', onViews, onListenError));
   listenVisits(myAcc());
   syncHelperTemplates();
 }
@@ -2812,6 +3587,7 @@ function onAccount(acc) {
     S.started = true;
     if (acc.role === 'admin') { startAdmin(); checkOldLocal(); } else if (acc.role === 'client') startClient(); else startHelper();
     show(S.view || 'visits');
+    reportSent(0);
     return;
   }
   if (acc.role === 'admin') { const i = S.accounts.findIndex(a => a.id === S.me.accountId); if (i >= 0) S.accounts[i] = S.me.account; }
@@ -2934,7 +3710,7 @@ async function boot() {
   try { await Cloud.init(cfg); } catch (e) { return screenError('Shelfie could not start its database.', e); }
   try { S.uid = await Cloud.signIn(); } catch (e) { return screenError(navigator.onLine ? 'Shelfie could not sign this phone in.' : 'Connect to the internet the first time you open Shelfie.', e); }
   listen('device', () => Cloud.listenDoc(`devices/${S.uid}`, dev => (dev ? onJoined(dev) : onNotJoined()), err => screenError('Shelfie could not check this phone.', err)));
-  window.addEventListener('online', scheduleRender);
+  window.addEventListener('online', () => { scheduleRender(); reportSent(0); planViews(3000); });
   window.addEventListener('offline', scheduleRender);
   window.addEventListener('hashchange', () => { const c = codeFromHash(); if (c && !S.me) { LS.set('pendingCode', c); showJoin(null); } });
 }

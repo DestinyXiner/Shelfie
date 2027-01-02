@@ -61,6 +61,12 @@ const Cloud = window.OMNI_TEST_BACKEND || (() => {
     async query(coll, filters, order, lim) {
       return docs(await F.getDocs(F.query(F.collection(db, coll), ...constraints(filters, order, lim))));
     },
+    // like query, but never answers from the phone's own copy
+    async queryLive(coll, filters) {
+      const s = await F.getDocs(F.query(F.collection(db, coll), ...constraints(filters)));
+      if (s.metadata.fromCache) throw Object.assign(new Error('offline'), { code: 'unavailable' });
+      return docs(s);
+    },
     listenDoc(path, cb, err) {
       return F.onSnapshot(ref(path), s => cb(s.exists() ? s.data() : null, { fromCache: s.metadata.fromCache }), err);
     },
